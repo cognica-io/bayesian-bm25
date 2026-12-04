@@ -10,10 +10,13 @@ import copy
 
 import pytest
 
-from benchmarks.merge_results import merge_results
-from benchmarks.reevaluation import run_dataset
-from benchmarks.tail_experiments import refresh_tail_experiments
-from tests.test_reevaluation_helpers import _prepared
+pytest.importorskip("scipy")
+pytest.importorskip("Stemmer")
+
+from benchmarks.merge_results import merge_results  # noqa: E402
+from benchmarks.reevaluation import run_dataset  # noqa: E402
+from benchmarks.tail_experiments import refresh_tail_experiments  # noqa: E402
+from tests.test_reevaluation_helpers import _prepared  # noqa: E402
 
 
 def test_tail_refresh_agrees_with_a_complete_run_and_preserves_density_results():

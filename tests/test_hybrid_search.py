@@ -13,15 +13,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from bayesian_bm25.fusion import AttentionLogOddsWeights
-from benchmarks import base_rate, hybrid_beir
-from benchmarks.hybrid_beir import (
+pytest.importorskip("pytrec_eval")
+pytest.importorskip("Stemmer")
+
+from bayesian_bm25.fusion import AttentionLogOddsWeights  # noqa: E402
+from benchmarks import base_rate, hybrid_beir  # noqa: E402
+from benchmarks.hybrid_beir import (  # noqa: E402
     DEFAULT_DATASETS,
     REQUIRED_DATASET_FILES,
     fusion_rrf,
     validate_dataset_inputs,
 )
-from benchmarks.ranking_eval import evaluate_run, ranked_run
+from benchmarks.ranking_eval import evaluate_run, ranked_run  # noqa: E402
 
 
 def _dataset_inputs(root, datasets=DEFAULT_DATASETS):

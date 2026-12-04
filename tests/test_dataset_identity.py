@@ -11,8 +11,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from benchmarks import hybrid_beir
-from benchmarks.dataset_identity import canonicalize_dataset
+pytest.importorskip("Stemmer")
+
+from benchmarks import hybrid_beir  # noqa: E402
+from benchmarks.dataset_identity import canonicalize_dataset  # noqa: E402
 
 
 def _dataset():

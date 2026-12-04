@@ -8,9 +8,9 @@
 
 import numpy as np
 import pytest
-from scipy.special import expit
 
 from bayesian_bm25.consistency import solve_offset
+from bayesian_bm25.probability import sigmoid
 from benchmarks.logistic_population import LogisticPopulation
 
 
@@ -30,7 +30,7 @@ def test_quadrature_count_roots_agree_with_full_population(kind):
             offset = population.solve(slope, target)
             exact = solve_offset(slope * values, target, tolerance=1e-12)
             assert offset == pytest.approx(exact, abs=2e-9)
-            count = np.sum(expit(slope * values - offset))
+            count = np.sum(sigmoid(slope * values - offset))
             assert count == pytest.approx(target, rel=1e-10, abs=1e-12)
             bound = population.count_error_bound(slope, offset)
             assert abs(population.count(slope, offset) - count) <= bound + 1e-11 * target

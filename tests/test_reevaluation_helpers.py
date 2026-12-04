@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("scipy")
+pytest.importorskip("Stemmer")
 
 from bayesian_bm25.consistency import dilute_offset, expected_count  # noqa: E402
 from bayesian_bm25.probability import sigmoid  # noqa: E402

@@ -11,11 +11,18 @@ import json
 import numpy as np
 import pytest
 
-from benchmarks import ceiling_slope
-from benchmarks.additional.judgment_baselines import fit_convex, fit_logistic, predict_logistic
-from benchmarks.ceiling_query import make_ceiling_query
-from benchmarks.query_signals import query_signals
-from tests.test_reevaluation_helpers import _prepared
+pytest.importorskip("scipy")
+pytest.importorskip("Stemmer")
+
+from benchmarks import ceiling_slope  # noqa: E402
+from benchmarks.additional.judgment_baselines import (  # noqa: E402
+    fit_convex,
+    fit_logistic,
+    predict_logistic,
+)
+from benchmarks.ceiling_query import make_ceiling_query  # noqa: E402
+from benchmarks.query_signals import query_signals  # noqa: E402
+from tests.test_reevaluation_helpers import _prepared  # noqa: E402
 
 
 def test_paper_grid_is_complete():

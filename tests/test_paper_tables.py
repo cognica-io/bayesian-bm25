@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("scipy")
+pytest.importorskip("Stemmer")
 
 from benchmarks.paper_tables import (  # noqa: E402
     BANDWIDTH_ROWS,

@@ -7,9 +7,13 @@
 """The measured pipeline uses the same count population as the scorer."""
 
 import numpy as np
+import pytest
 
-from bayesian_bm25.scorer import BayesianBM25Scorer
-from benchmarks.additional.calibration_cost import measure_scores
+pytest.importorskip("scipy")
+pytest.importorskip("Stemmer")
+
+from bayesian_bm25.scorer import BayesianBM25Scorer  # noqa: E402
+from benchmarks.additional.calibration_cost import measure_scores  # noqa: E402
 
 
 def test_cost_pipeline_retains_exact_count_and_separates_density_cost():
