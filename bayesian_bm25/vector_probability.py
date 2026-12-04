@@ -180,7 +180,12 @@ def _silverman_bandwidth(
     sigma_w = math.sqrt(max(w_var, 0.0))
 
     if sigma_w < _EPSILON:
-        return _EPSILON
+        # Degenerate single-point weights (e.g., gap_idx == 1) have zero
+        # weighted variance; fall back to the unweighted sample dispersion
+        # so the KDE bandwidth does not collapse to a Dirac spike.
+        sigma_w = float(np.std(distances))
+        if sigma_w < _EPSILON:
+            return _EPSILON
 
     h = (4.0 / (3.0 * n)) ** 0.2 * sigma_w
     return max(h, _EPSILON)
@@ -560,25 +565,23 @@ class VectorProbabilityTransform:
             sigma_R = self.sigma_G * 0.5
             pi_R = 0.3
 
-        if sigma_R < _EPSILON:
-            sigma_R = self.sigma_G * 0.5
+        min_sigma = max(0.05 * self.sigma_G, 1e-4)
+        if sigma_R < min_sigma:
+            sigma_R = max(self.sigma_G * 0.5, min_sigma)
 
         prev_ll = -np.inf
 
         for _ in range(max_iter):
-            # E-step: responsibilities
-            f_R_vals = pi_R * np.asarray(
-                _gaussian_pdf(distances, mu_R, sigma_R)
+            # E-step in log space so tail distances cannot underflow.
+            log_r = math.log(pi_R) + _log_gaussian_pdf(distances, mu_R, sigma_R)
+            log_g = math.log(1.0 - pi_R) + _log_gaussian_pdf(
+                distances, self.mu_G, self.sigma_G,
             )
-            f_G_vals = (1.0 - pi_R) * np.asarray(
-                _gaussian_pdf(distances, self.mu_G, self.sigma_G)
-            )
-
-            total = np.maximum(f_R_vals + f_G_vals, _EPSILON)
-            gamma = f_R_vals / total
+            log_total = np.logaddexp(log_r, log_g)
+            gamma = np.exp(log_r - log_total)
 
             # Log-likelihood for convergence check
-            ll = float(np.sum(np.log(total)))
+            ll = float(np.sum(log_total))
             if abs(ll - prev_ll) < tol:
                 break
             prev_ll = ll
@@ -594,8 +597,8 @@ class VectorProbabilityTransform:
                     np.sum(gamma * (distances - mu_R) ** 2) / gamma_sum
                 )
             )
-            if sigma_R < _EPSILON:
-                sigma_R = self.sigma_G * 0.1
+            if sigma_R < min_sigma:
+                sigma_R = min_sigma
 
             pi_R = float(np.clip(gamma_sum / n, 0.01, 0.99))
 
@@ -825,7 +828,7 @@ class VectorProbabilityTransform:
         # logit(P) = log P - log(1 - P)
         return log_p - np.log(-np.expm1(log_p))
 
-    def _calibrated_log_odds(
+    def _calibrated_log_ratio(
         self,
         eval_points: np.ndarray,
         sample_distances: np.ndarray,
@@ -841,8 +844,8 @@ class VectorProbabilityTransform:
         weight_temperature: float | None,
         background_kind: str | None,
         relevance_recall: float,
-    ) -> np.ndarray:
-        """Shared implementation of ``calibrate`` and ``calibrate_with_sample``."""
+    ) -> tuple[np.ndarray, str]:
+        """Compute recall-adjusted log density ratio and resolved posterior mode."""
         if eval_points.ndim != 1 or sample_distances.ndim != 1:
             raise ValueError("evaluation and sample distances must be one-dimensional")
         kind = background_kind
@@ -912,7 +915,42 @@ class VectorProbabilityTransform:
             )
             log_ratio = projected
 
-        return self._posterior_log_odds(log_ratio, posterior)
+        return log_ratio, posterior
+
+    def _calibrated_log_odds(
+        self,
+        eval_points: np.ndarray,
+        sample_distances: np.ndarray,
+        *,
+        weights: np.ndarray | None,
+        method: str,
+        bandwidth_factor: float,
+        density_prior: np.ndarray | None,
+        posterior: str | None,
+        monotone: bool,
+        duplicate_threshold: float | None,
+        background_distances: np.ndarray | None,
+        weight_temperature: float | None,
+        background_kind: str | None,
+        relevance_recall: float,
+    ) -> np.ndarray:
+        """Shared implementation of ``calibrate`` and ``calibrate_with_sample``."""
+        log_ratio, resolved_posterior = self._calibrated_log_ratio(
+            eval_points,
+            sample_distances,
+            weights=weights,
+            method=method,
+            bandwidth_factor=bandwidth_factor,
+            density_prior=density_prior,
+            posterior=posterior,
+            monotone=monotone,
+            duplicate_threshold=duplicate_threshold,
+            background_distances=background_distances,
+            weight_temperature=weight_temperature,
+            background_kind=background_kind,
+            relevance_recall=relevance_recall,
+        )
+        return self._posterior_log_odds(log_ratio, resolved_posterior)
 
     def calibrate(
         self,
@@ -1077,6 +1115,86 @@ class VectorProbabilityTransform:
         result = _clamp_probability(sigmoid(log_odds))
         return float(result[0]) if scalar else result
 
+    def ranking_score(
+        self,
+        distances: np.ndarray | float,
+        *,
+        weights: np.ndarray | None = None,
+        method: str = "auto",
+        bandwidth_factor: float = 1.0,
+        density_prior: np.ndarray | None = None,
+        posterior: str | None = None,
+        monotone: bool = False,
+        duplicate_threshold: float | None = None,
+        background_distances: np.ndarray | None = None,
+        weight_temperature: float | None = None,
+        background_kind: str | None = None,
+        relevance_recall: float = 1.0,
+    ) -> np.ndarray | float:
+        """Unsaturated ranking score (log density ratio before posterior cap).
+
+        For a marginal background, ``posterior="exact"`` clips estimated
+        products ``P_base * f_R / f_G`` that reach one. This method returns
+        the recall-adjusted log density ratio before that cap, so strong
+        candidates remain ordered without saturation ties.
+        """
+        scalar = np.ndim(distances) == 0
+        arr = np.atleast_1d(np.asarray(distances, dtype=np.float64))
+        log_ratio, _ = self._calibrated_log_ratio(
+            arr,
+            arr,
+            weights=weights,
+            method=method,
+            bandwidth_factor=bandwidth_factor,
+            density_prior=density_prior,
+            posterior=posterior,
+            monotone=monotone,
+            duplicate_threshold=duplicate_threshold,
+            background_distances=background_distances,
+            weight_temperature=weight_temperature,
+            background_kind=background_kind,
+            relevance_recall=relevance_recall,
+        )
+        return float(log_ratio[0]) if scalar else log_ratio
+
+    def ranking_score_with_sample(
+        self,
+        eval_distances: np.ndarray | float,
+        sample_distances: np.ndarray,
+        *,
+        weights: np.ndarray | None = None,
+        method: str = "auto",
+        bandwidth_factor: float = 1.0,
+        density_prior: np.ndarray | None = None,
+        posterior: str | None = None,
+        monotone: bool = False,
+        duplicate_threshold: float | None = None,
+        background_distances: np.ndarray | None = None,
+        weight_temperature: float | None = None,
+        background_kind: str | None = None,
+        relevance_recall: float = 1.0,
+    ) -> np.ndarray | float:
+        """Unsaturated ranking score using a separate retrieved density sample."""
+        scalar = np.ndim(eval_distances) == 0
+        eval_arr = np.atleast_1d(np.asarray(eval_distances, dtype=np.float64))
+        sample_arr = np.atleast_1d(np.asarray(sample_distances, dtype=np.float64))
+        log_ratio, _ = self._calibrated_log_ratio(
+            eval_arr,
+            sample_arr,
+            weights=weights,
+            method=method,
+            bandwidth_factor=bandwidth_factor,
+            density_prior=density_prior,
+            posterior=posterior,
+            monotone=monotone,
+            duplicate_threshold=duplicate_threshold,
+            background_distances=background_distances,
+            weight_temperature=weight_temperature,
+            background_kind=background_kind,
+            relevance_recall=relevance_recall,
+        )
+        return float(log_ratio[0]) if scalar else log_ratio
+
     def evidence(self, distances: np.ndarray | float, **kwargs) -> np.ndarray | float:
         """Prior-free evidence of the selected posterior and background.
 
@@ -1138,6 +1256,12 @@ def ivf_density_prior(
         Density prior weight(s) in (0, 1).
     """
     cell_population = np.asarray(cell_population, dtype=np.float64)
+    if not np.all(np.isfinite(cell_population)) or np.any(cell_population < 0.0):
+        raise ValueError("cell_population must be finite and non-negative")
+    if not math.isfinite(avg_population) or avg_population <= 0.0:
+        raise ValueError("avg_population must be positive and finite")
+    if not math.isfinite(gamma) or gamma <= 0.0:
+        raise ValueError("gamma must be positive and finite")
     safe_pop = np.maximum(cell_population, _EPSILON)
     ratio = avg_population / safe_pop - 1.0
     result = sigmoid(gamma * ratio)

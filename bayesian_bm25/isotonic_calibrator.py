@@ -11,23 +11,30 @@ from __future__ import annotations
 import numpy as np
 
 from bayesian_bm25.calibration import _pool_adjacent_violators
-from bayesian_bm25.probability import _clamp_probability
+from bayesian_bm25.probability import _clamp_probability, logit
 
 
 class IsotonicCalibrator:
     """Non-parametric monotone calibration via PAVA (numpy-only).
 
     The Pool Adjacent Violators Algorithm produces a monotonically
-    non-decreasing mapping from scores to probabilities.  At inference
-    time, binary search with linear interpolation maps new scores to
-    calibrated probabilities.
+    non-decreasing mapping from scores to probabilities.  Tied scores are
+    aggregated before PAVA so the fit is invariant to sample order.  At
+    inference time, vectorized piecewise linear interpolation maps new
+    scores to calibrated probabilities or log-odds.
     """
 
     def __init__(self) -> None:
         self._x: np.ndarray | None = None  # sorted score breakpoints
         self._y: np.ndarray | None = None  # corresponding calibrated values
 
-    def fit(self, scores: np.ndarray, labels: np.ndarray) -> None:
+    def fit(
+        self,
+        scores: np.ndarray,
+        labels: np.ndarray,
+        *,
+        sample_weight: np.ndarray | None = None,
+    ) -> None:
         """Fit isotonic regression via PAVA.
 
         Parameters
@@ -36,27 +43,41 @@ class IsotonicCalibrator:
             Raw model scores.
         labels : array
             Binary relevance labels (0 or 1).
+        sample_weight : array or None
+            Optional positive weight per observation.
         """
-        scores = np.asarray(scores, dtype=np.float64)
-        labels = np.asarray(labels, dtype=np.float64)
+        scores_arr = np.asarray(scores, dtype=np.float64).ravel()
+        labels_arr = np.asarray(labels, dtype=np.float64).ravel()
+        if scores_arr.shape != labels_arr.shape:
+            raise ValueError(
+                f"scores shape {scores_arr.shape} does not match labels shape {labels_arr.shape}"
+            )
+        if scores_arr.size == 0:
+            raise ValueError("scores must not be empty")
+        if sample_weight is None:
+            weights_arr = np.ones_like(scores_arr)
+        else:
+            weights_arr = np.asarray(sample_weight, dtype=np.float64).ravel()
+            if weights_arr.shape != scores_arr.shape or np.any(weights_arr <= 0.0):
+                raise ValueError("sample_weight must match scores and be positive")
 
-        # Sort by scores
-        order = np.argsort(scores)
-        x_sorted = scores[order]
-        y_sorted = labels[order]
+        # Aggregate tied scores so the fit does not depend on input order.
+        unique_x, inverse = np.unique(scores_arr, return_inverse=True)
+        group_weights = np.bincount(inverse, weights=weights_arr)
+        group_means = np.bincount(inverse, weights=weights_arr * labels_arr) / group_weights
 
-        # PAVA: merge adjacent blocks that violate monotonicity
-        block_means, block_lengths = _pool_adjacent_violators(
-            y_sorted, np.ones_like(y_sorted),
-        )
+        # PAVA: merge adjacent blocks that violate monotonicity.
+        block_means, block_lengths = _pool_adjacent_violators(group_means, group_weights)
 
-        # Breakpoints: mean score and mean label of each block
+        # Breakpoints: weighted mean score and mean label of each block.
         block_starts = np.concatenate(([0], np.cumsum(block_lengths)[:-1]))
-        self._x = np.add.reduceat(x_sorted, block_starts) / block_lengths
+        block_x_sums = np.add.reduceat(unique_x * group_weights, block_starts)
+        block_w_sums = np.add.reduceat(group_weights, block_starts)
+        self._x = block_x_sums / block_w_sums
         self._y = block_means
 
     def calibrate(self, scores: np.ndarray | float) -> np.ndarray | float:
-        """Apply isotonic calibration via binary search + interpolation.
+        """Apply isotonic calibration via vectorized linear interpolation.
 
         Parameters
         ----------
@@ -72,32 +93,13 @@ class IsotonicCalibrator:
 
         scores_arr = np.asarray(scores, dtype=np.float64)
         scalar = scores_arr.ndim == 0
-        scores_arr = np.atleast_1d(scores_arr)
+        interpolated = np.interp(np.atleast_1d(scores_arr), self._x, self._y)
+        result = _clamp_probability(interpolated)
+        return float(result[0]) if scalar else result.reshape(scores_arr.shape)
 
-        x = self._x
-        y = self._y
-
-        # Binary search: find insertion points
-        indices = np.searchsorted(x, scores_arr)
-
-        result = np.empty_like(scores_arr)
-        for i, (s, idx) in enumerate(zip(scores_arr, indices, strict=True)):
-            if idx == 0:
-                result[i] = y[0]
-            elif idx >= len(x):
-                result[i] = y[-1]
-            else:
-                # Linear interpolation between adjacent breakpoints
-                x0, x1 = x[idx - 1], x[idx]
-                y0, y1 = y[idx - 1], y[idx]
-                if x1 - x0 < 1e-12:
-                    result[i] = (y0 + y1) / 2.0
-                else:
-                    t = (s - x0) / (x1 - x0)
-                    result[i] = y0 + t * (y1 - y0)
-
-        result = _clamp_probability(result)
-        return float(result[0]) if scalar else result
+    def log_odds(self, scores: np.ndarray | float) -> np.ndarray | float:
+        """Calibrated log-odds: ``logit(calibrate(scores))``."""
+        return logit(self.calibrate(scores))
 
     def __call__(self, scores: np.ndarray | float) -> np.ndarray | float:
         return self.calibrate(scores)

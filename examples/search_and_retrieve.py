@@ -4,10 +4,12 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Scenario: End-to-end document search with calibrated probabilities.
+"""Scenario: End-to-end search with per-query calibration and BMW pruning.
 
-Build a search index, query it, and get back probabilities instead of
-opaque BM25 scores.  Uses bm25s as the backend.
+Uses ``BayesianBM25Scorer(calibration="query")`` (Procedure 3.14 and
+Section 3.9 of "From Scores to Evidence") to obtain scale-equivariant,
+count-constrained relevance probabilities while keeping ranking and
+Block-Max WAND pruning in unsaturated latent ranking-score space.
 
 Requires: pip install bayesian-bm25[scorer]
 """
@@ -16,7 +18,6 @@ import numpy as np
 
 from bayesian_bm25.scorer import BayesianBM25Scorer
 
-# --- Build a corpus ---
 corpus_texts = [
     "Python is a popular programming language for data science",
     "Machine learning algorithms learn patterns from data",
@@ -30,58 +31,63 @@ corpus_texts = [
     "Transfer learning reuses pretrained models for new tasks",
 ]
 
-# Simple whitespace tokenization (in practice, use a proper tokenizer)
 corpus_tokens = [text.lower().split() for text in corpus_texts]
 
-# --- Index with default auto-estimated parameters ---
-scorer = BayesianBM25Scorer(k1=1.2, b=0.75, method="lucene")
+scorer = BayesianBM25Scorer(
+    k1=1.2,
+    b=0.75,
+    method="lucene",
+    calibration="query",
+    kappa=1.0,
+    expected_relevant=2.0,
+    ceiling=0.85,
+)
 scorer.index(corpus_tokens, show_progress=False)
 
-print(f"Indexed {scorer.num_docs} documents")
-print(f"Average document length: {scorer.avgdl:.1f} tokens")
+print(f"Indexed {scorer.num_docs} documents (avgdl={scorer.avgdl:.1f} tokens)")
 
-# --- Single query ---
+# --- Single query with full explanation ---
 query = "machine learning python"
 query_tokens = query.lower().split()
 
+result = scorer.retrieve([query_tokens], k=5, explain=True)
 print(f"\nQuery: '{query}'")
-print(f"{'Rank':>4}  {'Prob':>8}  Document")
-print("-" * 60)
+print(f"{'Rank':>4}  {'Prob':>7}  {'RankScore':>10}  Document")
+print("-" * 72)
+for rank, (did, p, rs) in enumerate(
+    zip(result.doc_ids[0], result.probabilities[0], result.ranking_scores[0], strict=True), 1,
+):
+    print(f"  {rank:>2}   {float(p):7.4f}  {float(rs):+10.3f}  {corpus_texts[int(did)][:48]}...")
 
-doc_ids, probs = scorer.retrieve([query_tokens], k=5)
-for rank, (did, p) in enumerate(zip(doc_ids[0], probs[0], strict=True), 1):
-    print(f"  {rank:>2}   {p:7.4f}   {corpus_texts[did][:50]}...")
+# --- Sub-linear BMW-pruned retrieval in latent ranking-score space ---
+pruned_ids, pruned_probs, stats = scorer.retrieve_pruned(
+    query_tokens, k=5, block_size=4, intercept_method="factorized",
+)
+print(
+    f"\nBMW pruned top-5: docs={pruned_ids.tolist()} "
+    f"(blocks skipped={stats['blocks_skipped']}/{stats['blocks_total']})"
+)
 
-# --- Multiple queries at once ---
+# --- Batch queries with unsaturated ranking scores ---
 queries = [
     "neural networks brain",
     "data visualization",
     "unsupervised learning patterns",
 ]
-
-print(f"\n{'='*60}")
-print("Batch retrieval:")
 query_tokens_batch = [q.lower().split() for q in queries]
 doc_ids, probs = scorer.retrieve(query_tokens_batch, k=3)
-
+print("\nBatch retrieval:")
 for q, dids, ps in zip(queries, doc_ids, probs, strict=True):
-    print(f"\n  Query: '{q}'")
+    print(f"  Query: '{q}'")
     for did, p in zip(dids, ps, strict=True):
-        if p > 0:
-            print(f"    P={p:.4f}  {corpus_texts[did][:50]}...")
+        print(f"    P={float(p):.4f}  {corpus_texts[int(did)][:52]}...")
 
-# --- Dense probabilities: score ALL documents ---
-print(f"\n{'='*60}")
-print("Dense scoring (all documents):")
+# --- Full-corpus probabilities: verify exact count conservation ---
 all_probs = scorer.get_probabilities(query_tokens)
-
-# Sort by probability
-ranked = np.argsort(-all_probs)
-for did in ranked:
-    if all_probs[did] > 0:
-        print(f"  Doc {did:>2}: P={all_probs[did]:.4f}  {corpus_texts[did][:50]}...")
-
-# --- Using probabilities for filtering ---
-threshold = 0.4
-relevant = np.where(all_probs >= threshold)[0]
-print(f"\nDocuments with P >= {threshold}: {relevant.tolist()}")
+all_rank = scorer.get_ranking_scores(query_tokens)
+order = np.argsort(-all_rank, kind="stable")
+print(
+    f"\nCorpus posterior sum={all_probs.sum():.4f} "
+    f"(expected_relevant={scorer.expected_relevant}, ceiling={scorer.ceiling})"
+)
+print(f"Top-3 by unsaturated ranking score: {order[:3].tolist()}")

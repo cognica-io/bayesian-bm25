@@ -416,10 +416,13 @@ def calibrate_query(
         if not math.isfinite(n_population):
             raise ValueError("population_size must be finite")
         if n_population < n_scored:
-            raise ValueError(
-                f"population_size {population_size} is smaller than the "
-                f"number of scored documents {n_scored:g}"
-            )
+            if w is not None and (n_scored - n_population) <= 1e-9 * max(1.0, n_population):
+                n_population = n_scored
+            else:
+                raise ValueError(
+                    f"population_size {population_size} is smaller than the "
+                    f"number of scored documents {n_scored:g}"
+                )
     n_unscored = n_population - n_scored
 
     r = float(expected_relevant)
@@ -478,4 +481,107 @@ def calibrate_query(
         kappa=float(kappa),
         ceiling=float(ceiling),
         context=count_calibration.context,
+    )
+
+
+def calibrate_query_from_tail_sample(
+    top_scores: np.ndarray,
+    tail_sample_scores: np.ndarray,
+    population_size: float,
+    *,
+    kappa: float | None = None,
+    expected_relevant: float | None = None,
+    ceiling: float | None = None,
+    dispersion: str = "std",
+    scale: float | None = None,
+    fallback_scale: float | None = None,
+    match_threshold: float | None = 0.0,
+    intercept: str = "exact",
+    context: CalibrationContext | None = None,
+) -> QueryCalibration:
+    """Calibrate one query from a retrieved top-k list plus a tail sample.
+
+    Implements Section 3.3 (level 2) of "From Scores to Evidence". The
+    ``k`` retrieved scores enter the count constraint with weight 1, and
+    the ``m`` scores sampled uniformly from the remaining ``N - k``
+    unscored documents enter with multiplicity ``(N - k) / m`` so total
+    population weight equals ``population_size``.
+
+    When ``scale`` is omitted, dispersion is estimated from matching
+    scores (those strictly above ``match_threshold`` when set, or all
+    supplied scores when ``match_threshold is None``). For dense
+    similarities, pass ``scale=tail_scale(top_scores)`` (Section 4.8) and
+    ``match_threshold=None``.
+    """
+    top = np.asarray(top_scores, dtype=np.float64).ravel()
+    tail = np.asarray(tail_sample_scores, dtype=np.float64).ravel()
+    if top.size == 0:
+        raise ValueError("top_scores must not be empty")
+    if not np.all(np.isfinite(top)) or not np.all(np.isfinite(tail)):
+        raise ValueError("top_scores and tail_sample_scores must be finite")
+
+    n_pop = float(population_size)
+    if not math.isfinite(n_pop) or n_pop < float(top.size):
+        raise ValueError(
+            f"population_size ({population_size}) must be finite and >= "
+            f"len(top_scores) ({top.size})"
+        )
+
+    n_remaining = n_pop - float(top.size)
+    if n_remaining > 0.0:
+        if tail.size == 0:
+            raise ValueError(
+                "tail_sample_scores must not be empty when population_size > len(top_scores)"
+            )
+        combined_scores = np.concatenate([top, tail])
+        tail_weight = n_remaining / float(tail.size)
+        combined_weights: np.ndarray | None = np.concatenate(
+            [np.ones(top.size, dtype=np.float64), np.full(tail.size, tail_weight, dtype=np.float64)]
+        )
+    else:
+        combined_scores = top
+        combined_weights = None
+
+    if scale is None:
+        if match_threshold is None:
+            match_mask = None
+        else:
+            match_mask = combined_scores > float(match_threshold)
+            # For weighted populations where dispersion is taken over matching docs,
+            # compute the weighted std when method=="std" so top-k isn't overweighted.
+            if dispersion == "std" and combined_weights is not None and np.any(match_mask):
+                m_scores = combined_scores[match_mask]
+                m_weights = combined_weights[match_mask]
+                if float(np.ptp(m_scores)) > 0.0:
+                    w_sum = float(np.sum(m_weights))
+                    w_mean = float(np.dot(m_weights, m_scores) / w_sum)
+                    w_var = float(np.dot(m_weights, (m_scores - w_mean) ** 2) / w_sum)
+                    if w_var > 0.0:
+                        scale = math.sqrt(w_var)
+    else:
+        match_mask = None
+
+    resolved_context = (
+        CalibrationContext(
+            reference_population="corpus_tail_sample",
+            count_source="convention" if expected_relevant is None else "supplied",
+            slope_source="convention" if kappa is None else "supplied",
+            ceiling_source="convention" if ceiling is None else "supplied",
+        )
+        if context is None
+        else context
+    )
+    return calibrate_query(
+        combined_scores,
+        kappa=kappa,
+        expected_relevant=expected_relevant,
+        ceiling=ceiling,
+        population_size=None if combined_weights is not None else n_pop,
+        dispersion=dispersion,
+        scale=scale,
+        fallback_scale=fallback_scale,
+        match_mask=match_mask,
+        weights=combined_weights,
+        intercept=intercept,
+        context=resolved_context,
     )

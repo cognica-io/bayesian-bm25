@@ -17,8 +17,14 @@ import numpy as np
 
 from bayesian_bm25.calibration_context import CalibrationContext
 from bayesian_bm25.count_calibration import CountCalibration, calibrate_count
-from bayesian_bm25.fusion import _resolve_alpha, log_odds_fusion
+from bayesian_bm25.fusion import (
+    _resolve_alpha,
+    confidence_exponent,
+    evidence_correlation,
+    log_odds_fusion,
+)
 from bayesian_bm25.probability import _EPSILON, logit, sigmoid
+from bayesian_bm25.retrieval_result import RetrievalResult
 from bayesian_bm25.scorer import BayesianBM25Scorer
 
 _VALID_ALPHA_VALUES = (float, int, str, type(None))
@@ -88,6 +94,8 @@ class MultiFieldScorer:
             raise ValueError("kappa must be positive and finite")
         if not np.isfinite(ceiling) or not 0.0 < ceiling <= 1.0:
             raise ValueError("ceiling must be finite and in (0, 1]")
+        if isinstance(alpha, str) and alpha not in ("auto", "correlation"):
+            raise ValueError("string alpha must be 'auto' or 'correlation'")
         self._fields = list(fields)
         self._alpha = alpha
         self._base_rate = base_rate
@@ -186,13 +194,22 @@ class MultiFieldScorer:
 
         self._num_docs = len(documents)
 
-    def get_probabilities(self, query_tokens: list[str]) -> np.ndarray:
+    def get_probabilities(
+        self,
+        query_tokens: list[str],
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> np.ndarray:
         """Get fused probabilities for all documents (dense array).
 
         Parameters
         ----------
         query_tokens : list of str
             Tokens for a single query.
+        expected_relevant, kappa, ceiling : float or None
+            Optional query-time overrides (require ``calibration="query"``).
 
         Returns
         -------
@@ -203,39 +220,90 @@ class MultiFieldScorer:
             raise RuntimeError("Call index() before get_probabilities().")
 
         if self._calibration == "query":
-            evidence, model = self._query_count_model(query_tokens)
+            evidence, model = self._query_count_model(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
             return np.asarray(model.probability(evidence))
+        if any(v is not None for v in (expected_relevant, kappa, ceiling)):
+            raise ValueError("query parameter overrides require calibration='query'")
         return np.asarray(sigmoid(self.get_log_odds(query_tokens)))
 
-    def _query_count_model(self, query_tokens: list[str]) -> tuple[np.ndarray, CountCalibration]:
+    def _query_count_model(
+        self,
+        query_tokens: list[str],
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> tuple[np.ndarray, CountCalibration]:
         """Pool each field's evidence and constrain the fused corpus count."""
         if not self._scorers:
             raise RuntimeError("Call index() before scoring.")
+        count = self._expected_relevant if expected_relevant is None else float(expected_relevant)
+        slope = self._kappa if kappa is None else float(kappa)
+        cap = self._ceiling if ceiling is None else float(ceiling)
         columns = []
         for field in self._fields:
             scorer = self._scorers[field]
             scores = scorer._raw_scores(query_tokens)
-            calibration = scorer._calibration_from_scores(scores)
+            calibration = scorer._calibration_from_scores(
+                scores, expected_relevant=count, kappa=slope, ceiling=1.0,
+            )
             columns.append(calibration.evidence(scores))
+        evidence_matrix = np.column_stack(columns)
         weights = np.array([self._field_weights[field] for field in self._fields])
+        if self._alpha == "correlation":
+            if len(self._fields) < 2:
+                eff_alpha = 0.0
+            else:
+                try:
+                    corr = evidence_correlation(evidence_matrix)
+                    eff_alpha = confidence_exponent(len(self._fields), corr)
+                except ValueError:
+                    eff_alpha = 0.5
+        else:
+            eff_alpha = _resolve_alpha(self._alpha, default=0.5)
         pooled = np.asarray(log_odds_fusion(
-            np.column_stack(columns), alpha=_resolve_alpha(self._alpha, default=0.5),
-            weights=weights,
+            evidence_matrix, alpha=eff_alpha, weights=weights,
         ))
         model = calibrate_count(
-            pooled, self._expected_relevant, ceiling=self._ceiling,
+            pooled, count, ceiling=cap,
             context=self._calibration_context,
         )
         return pooled, model
 
-    def get_ranking_scores(self, query_tokens: list[str]) -> np.ndarray:
+    def get_ranking_scores(
+        self,
+        query_tokens: list[str],
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> np.ndarray:
         """Keep the latent fused ordering when a posterior ceiling saturates."""
         if self._calibration == "query":
-            evidence, model = self._query_count_model(query_tokens)
+            evidence, model = self._query_count_model(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
             return np.asarray(model.ranking_score(evidence))
+        if any(v is not None for v in (expected_relevant, kappa, ceiling)):
+            raise ValueError("query parameter overrides require calibration='query'")
         return self.get_log_odds(query_tokens)
 
-    def get_log_odds(self, query_tokens: list[str]) -> np.ndarray:
+    def get_log_odds(
+        self,
+        query_tokens: list[str],
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> np.ndarray:
         """Get fused log-odds for all documents (dense array).
 
         The per-field posteriors are pooled in log-odds space without
@@ -259,8 +327,15 @@ class MultiFieldScorer:
         if not self._scorers:
             raise RuntimeError("Call index() before get_log_odds().")
         if self._calibration == "query":
-            evidence, model = self._query_count_model(query_tokens)
+            evidence, model = self._query_count_model(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
             return np.asarray(model.log_odds(evidence))
+        if any(v is not None for v in (expected_relevant, kappa, ceiling)):
+            raise ValueError("query parameter overrides require calibration='query'")
 
         field_log_odds = np.column_stack([
             self._scorers[field].get_log_odds(query_tokens)
@@ -272,7 +347,11 @@ class MultiFieldScorer:
             [self._field_weights[f] for f in self._fields],
             dtype=np.float64,
         )
-        effective_alpha = _resolve_alpha(self._alpha, default=0.5)
+        effective_alpha = (
+            0.5
+            if self._alpha == "correlation"
+            else _resolve_alpha(self._alpha, default=0.5)
+        )
 
         return np.asarray(
             log_odds_fusion(field_log_odds, alpha=effective_alpha, weights=weights),
@@ -284,42 +363,104 @@ class MultiFieldScorer:
         query_tokens: list[str],
         k: int = 10,
         return_log_odds: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray]:
+        explain: bool = False,
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | RetrievalResult:
         """Retrieve top-k documents by fused relevance.
 
-        Documents are ranked on the fused log-odds, which do not
-        saturate; the returned values are probabilities unless
-        ``return_log_odds`` is set.
-
-        Parameters
-        ----------
-        query_tokens : list of str
-            Tokens for a single query.
-        k : int
-            Number of documents to retrieve.
-        return_log_odds : bool
-            Return fused log-odds instead of probabilities.
-
-        Returns
-        -------
-        doc_ids : ndarray of shape (k,)
-            Document indices sorted by descending relevance.
-        probabilities : ndarray of shape (k,)
-            Fused relevance probabilities (or log-odds) for the top-k
-            documents.
+        Documents are ranked on the unsaturated ranking score; returned
+        values are probabilities unless ``return_log_odds`` is set. When
+        ``explain=True``, returns a :class:`RetrievalResult` containing
+        per-document fused traces alongside ``ranking_scores`` and
+        ``posterior_log_odds``.
         """
         if self._calibration == "query":
-            evidence, model = self._query_count_model(query_tokens)
+            evidence, model = self._query_count_model(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
             ranking = np.asarray(model.ranking_score(evidence))
             log_odds = np.asarray(model.log_odds(evidence))
+            calibrations: list[CountCalibration] | None = [model]
         else:
+            if any(v is not None for v in (expected_relevant, kappa, ceiling)):
+                raise ValueError("query parameter overrides require calibration='query'")
             log_odds = self.get_log_odds(query_tokens)
             ranking = log_odds
+            calibrations = None
         k = min(k, len(log_odds))
         top_k_ids = np.argsort(-ranking, kind="stable")[:k]
-        if return_log_odds:
-            return top_k_ids, log_odds[top_k_ids]
-        return top_k_ids, np.asarray(sigmoid(log_odds[top_k_ids]), dtype=np.float64)
+        selected_ranking = ranking[top_k_ids]
+        selected_lo = log_odds[top_k_ids]
+        values = (
+            selected_lo
+            if return_log_odds
+            else np.asarray(sigmoid(selected_lo), dtype=np.float64)
+        )
+        if not explain:
+            return top_k_ids, values
+
+        from bayesian_bm25.debug import FusionDebugger
+
+        first_scorer = self._scorers[self._fields[0]]
+        debugger = FusionDebugger(first_scorer._transform)
+        field_ev_cols = (
+            [
+                self._scorers[f].calibrate_query(
+                    query_tokens,
+                    expected_relevant=expected_relevant,
+                    kappa=kappa,
+                ).evidence(self._scorers[f]._raw_scores(query_tokens))
+                for f in self._fields
+            ]
+            if self._calibration == "query"
+            else [self._scorers[f].get_probabilities(query_tokens) for f in self._fields]
+        )
+        weights_arr = np.array([self._field_weights[f] for f in self._fields], dtype=np.float64)
+        eff_alpha = (
+            0.5
+            if self._alpha == "correlation"
+            else _resolve_alpha(self._alpha, default=0.5)
+        )
+        explanations = []
+        for pos, did_np in enumerate(top_k_ids):
+            did = int(did_np)
+            if self._calibration == "query" and calibrations is not None:
+                field_vals = [float(col[did]) for col in field_ev_cols]
+                trace = debugger.trace_fusion(
+                    field_vals,
+                    names=list(self._fields),
+                    method="log_odds",
+                    alpha=eff_alpha,
+                    weights=weights_arr,
+                    from_log_odds=True,
+                )
+                trace.posterior_log_odds = float(selected_lo[pos])
+                trace.fused_probability = float(sigmoid(selected_lo[pos]))
+            else:
+                field_vals = [float(col[did]) for col in field_ev_cols]
+                trace = debugger.trace_fusion(
+                    field_vals,
+                    names=list(self._fields),
+                    method="log_odds",
+                    alpha=eff_alpha,
+                    weights=weights_arr,
+                )
+            explanations.append(trace)
+
+        return RetrievalResult(
+            doc_ids=top_k_ids[np.newaxis, :],
+            probabilities=values[np.newaxis, :],
+            explanations=[explanations],
+            calibrations=calibrations,
+            ranking_scores=selected_ranking[np.newaxis, :],
+            posterior_log_odds=selected_lo[np.newaxis, :],
+        )
 
     def add_documents(
         self,

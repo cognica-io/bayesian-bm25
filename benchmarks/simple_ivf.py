@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 
+from bayesian_bm25.index_statistics import ivf_query_background_moments
 from benchmarks.ivf_search_result import IVFSearchResult
 
 _EPSILON = 1e-12
@@ -221,32 +222,8 @@ class SimpleIVF:
         probed[np.asarray(result.probed_cell_ids, dtype=np.int64)] = True
         unprobed = ~probed
 
-        # Orthogonal variance per unit of (1 - a^2)(1 - s^2), from the
-        # probed candidates.
-        orthogonal_scale = 0.0
-        if len(scores) > 0:
-            member_cosine = 1.0 - self.background_distances[candidate_indices]
-            predicted = centroid_scores[cells] * member_cosine
-            orthogonal = (1.0 - member_cosine**2) * (1.0 - centroid_scores[cells] ** 2)
-            denominator = float(np.sum(orthogonal))
-            if denominator > _EPSILON:
-                orthogonal_scale = float(np.sum((scores - predicted) ** 2)) / denominator
-
-        s = centroid_scores[unprobed]
-        first = float(np.sum(scores)) + float(np.sum(s * self.cell_cosine_sums[unprobed]))
-        second = float(np.sum(scores * scores)) + float(
-            np.sum(
-                s * s * self.cell_cosine_square_sums[unprobed]
-                + orthogonal_scale
-                * (1.0 - s * s)
-                * (self.cell_populations[unprobed] - self.cell_cosine_square_sums[unprobed])
-            )
-        )
-        n_total = len(scores) + int(np.sum(self.cell_populations[unprobed]))
+        excluded_unprobed_scores: np.ndarray | None = None
         if excluded_indices is not None:
-            # Probed exclusions are already absent from result candidates.
-            # For unprobed cells remove the actual held-out contribution
-            # from the moment model of the full indexed population.
             unscored = excluded[unprobed[self.assignments[excluded]]]
             if unscored.size:
                 if query_vector is None:
@@ -257,18 +234,26 @@ class SimpleIVF:
                     raise ValueError(
                         "query_vector must be a finite nonzero vector of index dimension"
                     )
-                excluded_scores = np.asarray(
+                excluded_unprobed_scores = np.asarray(
                     self.embeddings[unscored] @ (vector / norm), dtype=np.float64,
                 )
-                first -= float(np.sum(excluded_scores))
-                second -= float(np.sum(excluded_scores**2))
-                n_total -= unscored.size
-        if n_total == 0:
-            return 1.0, _EPSILON
 
-        mean_similarity = first / n_total
-        variance = max(second / n_total - mean_similarity * mean_similarity, 0.0)
-        return 1.0 - mean_similarity, max(math.sqrt(variance), _EPSILON)
+        candidate_member_cosines = (
+            1.0 - self.background_distances[candidate_indices]
+            if len(candidate_indices) > 0
+            else np.empty(0, dtype=np.float64)
+        )
+        return ivf_query_background_moments(
+            centroid_scores,
+            self.cell_populations,
+            self.cell_cosine_sums,
+            self.cell_cosine_square_sums,
+            result.probed_cell_ids,
+            scores,
+            cells,
+            candidate_member_cosines,
+            excluded_unprobed_scores=excluded_unprobed_scores,
+        )
 
     def _docs_for_cells(self, cell_ids: np.ndarray) -> np.ndarray:
         doc_groups: list[np.ndarray] = []

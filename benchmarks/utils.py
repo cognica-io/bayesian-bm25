@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import ir_datasets
 import numpy as np
 
 
@@ -27,6 +26,8 @@ class IRDataset:
 
 def load_beir_dataset(dataset_name: str, split: str = "test") -> IRDataset:
     """Load a BEIR dataset via ir_datasets."""
+    import ir_datasets
+
     ds_id = f"beir/{dataset_name}/{split}"
     print(f"  Loading {ds_id}...")
     ds = ir_datasets.load(ds_id)

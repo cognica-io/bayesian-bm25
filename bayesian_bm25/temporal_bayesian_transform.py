@@ -40,12 +40,15 @@ class TemporalBayesianTransform(BayesianProbabilityTransform):
         beta: float = 0.0,
         base_rate: float | None = None,
         decay_half_life: float = 1000.0,
+        prior_fn: callable | None = None,
     ) -> None:
         if decay_half_life <= 0.0:
             raise ValueError(
                 f"decay_half_life must be positive, got {decay_half_life}"
             )
-        super().__init__(alpha=alpha, beta=beta, base_rate=base_rate)
+        super().__init__(
+            alpha=alpha, beta=beta, base_rate=base_rate, prior_fn=prior_fn,
+        )
         self._decay_half_life = decay_half_life
         self._decay_rate = np.log(2.0) / decay_half_life
         self._timestamp: int = 0
@@ -72,6 +75,7 @@ class TemporalBayesianTransform(BayesianProbabilityTransform):
         mode: str = "balanced",
         tfs: np.ndarray | None = None,
         doc_len_ratios: np.ndarray | None = None,
+        method: str = "gradient",
     ) -> None:
         """Learn alpha and beta with temporal weighting.
 
@@ -87,7 +91,7 @@ class TemporalBayesianTransform(BayesianProbabilityTransform):
             Per-sample timestamps.  When None, all samples are weighted
             equally (equivalent to parent class behavior).
         learning_rate : step size for gradient updates
-        max_iterations : maximum number of gradient descent steps
+        max_iterations : maximum number of optimization steps
         tolerance : convergence threshold on parameter change
         mode : str
             Training mode: "balanced", "prior_aware", or "prior_free".
@@ -95,10 +99,16 @@ class TemporalBayesianTransform(BayesianProbabilityTransform):
             Term frequencies per sample.  Required when mode="prior_aware".
         doc_len_ratios : array or None
             Document length ratios per sample.  Required when mode="prior_aware".
+        method : str
+            Optimization method: ``"gradient"`` (default) or ``"newton"``.
         """
         if mode not in self._VALID_MODES:
             raise ValueError(
                 f"mode must be one of {self._VALID_MODES}, got {mode!r}"
+            )
+        if method not in self._VALID_FIT_METHODS:
+            raise ValueError(
+                f"method must be one of {self._VALID_FIT_METHODS}, got {method!r}"
             )
         if mode == "prior_aware" and (tfs is None or doc_len_ratios is None):
             raise ValueError(
@@ -118,57 +128,47 @@ class TemporalBayesianTransform(BayesianProbabilityTransform):
         else:
             sample_weights = np.ones(len(scores), dtype=np.float64)
 
-        priors: np.ndarray | None = None
+        offset_logits = np.zeros_like(scores, dtype=np.float64)
         if mode == "prior_aware":
             tfs_arr = np.asarray(tfs, dtype=np.float64)
             dlr_arr = np.asarray(doc_len_ratios, dtype=np.float64)
-            priors = np.asarray(
-                self.composite_prior(tfs_arr, dlr_arr), dtype=np.float64
+            offset_logits = self._prior_log_odds_for_training(scores, tfs_arr, dlr_arr)
+
+        if method == "newton":
+            alpha, beta = self._fit_newton(
+                scores, labels, sample_weights, offset_logits,
+                max_iterations, tolerance,
             )
+        else:
+            alpha = self.alpha
+            beta = self.beta
 
-        alpha = self.alpha
-        beta = self.beta
-
-        for _ in range(max_iterations):
-            L = _clamp_probability(sigmoid(alpha * (scores - beta)))
-
-            if mode == "prior_aware":
-                p = priors
-                denom = L * p + (1.0 - L) * (1.0 - p)
-                predicted = _clamp_probability(L * p / denom)
-
-                dP_dL = p * (1.0 - p) / (denom ** 2)
-                dL_dalpha = L * (1.0 - L) * (scores - beta)
-                dL_dbeta = -L * (1.0 - L) * alpha
-
-                error = predicted - labels
-                grad_alpha = np.mean(sample_weights * error * dP_dL * dL_dalpha)
-                grad_beta = np.mean(sample_weights * error * dP_dL * dL_dbeta)
-            else:
-                predicted = L
+            for _ in range(max_iterations):
+                logits = alpha * (scores - beta) + offset_logits
+                predicted = _clamp_probability(sigmoid(logits))
                 error = predicted - labels
                 grad_alpha = np.mean(sample_weights * error * (scores - beta))
                 grad_beta = np.mean(sample_weights * error * (-alpha))
 
-            new_alpha = alpha - learning_rate * grad_alpha
-            new_beta = beta - learning_rate * grad_beta
+                new_alpha = alpha - learning_rate * grad_alpha
+                new_beta = beta - learning_rate * grad_beta
 
-            if abs(new_alpha - alpha) < tolerance and abs(new_beta - beta) < tolerance:
+                if abs(new_alpha - alpha) < tolerance and abs(new_beta - beta) < tolerance:
+                    alpha = new_alpha
+                    beta = new_beta
+                    break
+
                 alpha = new_alpha
                 beta = new_beta
-                break
 
-            alpha = new_alpha
-            beta = new_beta
-
-        self.alpha = alpha
-        self.beta = beta
+        self.alpha = float(alpha)
+        self.beta = float(beta)
         self._training_mode = mode
         self._n_updates = 0
         self._grad_alpha_ema = 0.0
         self._grad_beta_ema = 0.0
-        self._alpha_avg = alpha
-        self._beta_avg = beta
+        self._alpha_avg = self.alpha
+        self._beta_avg = self.beta
 
     def update(
         self,

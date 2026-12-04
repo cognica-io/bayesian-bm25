@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bayesian-bm25"
-version = "0.12.1"
+version = "0.13.0"
 description = "Bayesian probability transforms for BM25 retrieval scores"
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,7 +30,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["bayesian_bm25*", "benchmarks*"]
+include = ["bayesian_bm25*"]
 
 [tool.ruff]
 target-version = "py310"

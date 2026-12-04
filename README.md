@@ -19,7 +19,11 @@ Key capabilities:
 - **Score-to-probability transform** -- model relevance probabilities from BM25 scores, an optional document prior, and supplied or learned calibration parameters
 - **Per-query calibration** -- `BayesianBM25Scorer(calibration="query")` and `calibrate_query()` set the slope to `kappa / sigma_q`, the evidence per standard deviation of a query's matching scores, and solve the offset from the count constraint `sum_d P(R=1 | s_d) = expected_relevant` ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Theorem 3.7, Procedure 3.14); the result is a monotone transform of the BM25 score per query, invariant to the scale of the scores, with at most `expected_relevant / p` documents above probability `p`
 - **Relevance ceiling** -- `calibrate_count()` and `calibrate_query(..., ceiling=...)` implement `P = ceiling * sigmoid(ranking_score)` with the offset solved at `expected_relevant / ceiling`; posterior log-odds and prior-free evidence describe this capped posterior, while `ranking_score()` preserves ordering at its numerical ceiling
+- **Judgment calibration & quadrature** -- `select_judgment_strata()`, `estimate_ceiling_from_judgments()`, `fit_ceiling_and_slope()`, and `fit_standardized_slopes()` estimate ceilings and standardized slopes from small judgment budgets (30 to 90 labels) with `LogisticPopulation` pure-NumPy discrete Gaussian quadrature and exact fallback ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 3.9, Proposition 3.22, Remark 3.27)
+- **Sub-linear calibration & BMW pruning** -- `TermIndexStatistics`, `calibrate_query_from_tail_sample()`, `BlockMaxIndex.build_sparse()`, and `BayesianBM25Scorer.retrieve_pruned()` support `O(|q|)` factorized and tail-sample intercepts plus exact Block-Max WAND pruning in unsaturated log-odds and latent ranking scores ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Sections 3.3-3.4, Theorem 3.20)
 - **Dense tail units** -- `tail_scale(retrieved_similarities, k=...)` measures mean excess over the k-th best score; pass it as `scale` to calibrate the full population or a weighted tail sample, keeping the scale sample separate from the count population
+- **Multi-signal hybrid pipeline & query priors** -- `HybridEvidencePipeline` combines two or more retrieval signals (BM25, dense tail/bulk units, calibrated neural rerankers, metadata) with explicit non-match scoring, correlation-aware fusion (`pooled`, `additive`, `gaussian`), post-fusion count/ceiling calibration, and `QueryPrior` / `apply_answerability_gate()` for unanswerable queries
+- **Text identity & deduplication** -- `deduplicate_corpus()`, `merge_alias_judgments()`, `exclude_query_copies()`, and `find_near_duplicates()` implement exact and near-duplicate corpus canonicalization before indexing and calibration ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 6.2 & 6.10)
 - **Log-odds ranking and fusion** -- `score_to_log_odds()`, `get_log_odds()`, `log_odds_fusion()`, `log_odds_or()` / `log_odds_and()` / `log_odds_not()` and the `from_log_odds` / `return_log_odds` options of the fusion classes keep every step in log-odds; a probability rounds to 1 above about 36.7 in log-odds and is clamped at about 23.0, after which documents tie and their order is decided by tie-breaking
 - **Base rate calibration** -- corpus-level base rate prior estimated from score distribution (95th percentile, mixture model, or elbow detection) decomposes the posterior into three additive log-odds terms; scores alone cannot identify the prevalence, so each of these rules adds a shape assumption (see the benchmarks below for how far that goes)
 - **Parameter learning** -- batch gradient descent or online SGD with EMA-smoothed gradients and Polyak averaging, with three training modes: balanced (C1), prior-aware (C2), and prior-free (C3)
@@ -33,11 +37,11 @@ Key capabilities:
 - **Temporal adaptation** -- `TemporalBayesianTransform` uses exponential decay to weight recent observations more heavily in `fit()`, tracking concept drift in non-stationary relevance patterns (Section 12.2 #3)
 - **Hybrid search** -- `calibrate_query()` applies a monotone score model to cosine similarities, including tail units and a supplied count; the earlier `cosine_to_probability()` only rescales cosine scores into the unit interval and does not identify relevance probabilities
 - **Vector score models** -- `VectorProbabilityTransform` distinguishes a non-relevant background (add the log density ratio to the prior log-odds) from a marginal background (`P = base_rate * relevance_recall * f_R / f_G`). `fit_background()` defaults to a marginal KDE; Gaussian moments are an explicit shape model. `evidence()` removes the prior from the selected posterior. `calibrate_with_sample()` separates the retrieved density sample from evaluation points. External weights take precedence over gap detection, and `duplicate_threshold` excludes copies of the query from density estimation.
-- **Index-aware density priors** -- `ivf_density_prior()` and `knn_density_prior()` provide density-based prior weights from IVF cell populations and k-NN distances for informing the vector calibration ([Jeong, 2026c](https://doi.org/10.5281/zenodo.19181568), Strategy 4.6.2)
-- **WAND pruning** -- `wand_upper_bound()` computes safe Bayesian probability upper bounds for document pruning in top-k retrieval, and `wand_upper_bound_log_odds()` / `QueryCalibration.upper_bound_log_odds()` the same bounds in log-odds, which keep discriminating once probability bounds saturate; `BlockMaxIndex` provides tighter block-level bounds for BMW-style pruning (Section 6.2, Corollary 7.4.2)
+- **Index-derived IVF & HNSW statistics** -- `ivf_query_background_moments()`, `hnsw_trajectory_density_sample()`, `hnsw_edge_background_moments()`, `hnsw_local_density_prior()`, `ivf_density_prior()`, and `knn_density_prior()` derive query-specific backgrounds and density priors directly from ANN index structures ([Jeong, 2026c](https://doi.org/10.5281/zenodo.19181568), Strategy 4.6.2; [Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Proposition 4.17 & Section 4.7)
+- **WAND & Block-Max WAND pruning** -- `wand_upper_bound()` / `wand_upper_bound_log_odds()`, `QueryCalibration.upper_bound_log_odds()` / `upper_bound_ranking_score()`, and `BlockMaxIndex` (`build_sparse()`, `query_block_upper_bound_ranking_score()`, `query_block_upper_bound_log_odds()`) provide exact block-level upper bounds without probability saturation
 - **Calibration metrics** -- `calibration_report_from_log_odds()` and `CalibrationAccumulator` report log-loss skill, count ratio, and calibration slope with an explicit `CalibrationContext`; probability-input ECE, Brier, and reliability reports remain available
-- **Fusion debugger** -- `FusionDebugger` records every intermediate value through the full pipeline (likelihood, prior, posterior, fusion) for transparent inspection, document comparison, and crossover detection; supports hierarchical fusion tracing with AND/OR/NOT composition and gating trace fields
-- **Multi-field search** -- `MultiFieldScorer` maintains separate BM25 indexes per field and fuses field-level probabilities via log-odds conjunction with configurable per-field weights
+- **Fusion debugger** -- `FusionDebugger` records every intermediate value through the full pipeline (likelihood, prior, posterior, fusion, ceiling, unsaturated ranking score, and source/target priors via `trace_evidence_document()` and `trace_calibrated_vector()`) for transparent inspection, document comparison, and crossover detection
+- **Multi-field search** -- `MultiFieldScorer` maintains separate BM25 indexes per field, supports `calibration="query"` with per-query `expected_relevant`/`kappa`/`ceiling` overrides, `retrieve(explain=True)`, and `alpha="correlation"` correlation-aware pooling across fields
 - **Search integration** -- drop-in scorer wrapping [bm25s](https://github.com/xhluca/bm25s) that returns probabilities instead of raw scores
 
 ## Adoption
@@ -62,39 +66,7 @@ pip install bayesian-bm25[scorer]
 
 ## Quick Start
 
-### Converting BM25 Scores to Probabilities
-
-```python
-import numpy as np
-from bayesian_bm25 import BayesianProbabilityTransform
-
-transform = BayesianProbabilityTransform(alpha=1.5, beta=1.0, base_rate=0.01)
-
-scores = np.array([0.5, 1.0, 1.5, 2.0, 3.0])
-tfs = np.array([1, 2, 3, 5, 8])
-doc_len_ratios = np.array([0.3, 0.5, 0.8, 1.0, 1.5])
-
-probabilities = transform.score_to_probability(scores, tfs, doc_len_ratios)
-```
-
-### End-to-End Search with Probabilities
-
-```python
-from bayesian_bm25 import BayesianBM25Scorer
-
-corpus_tokens = [
-    ["python", "machine", "learning"],
-    ["deep", "learning", "neural", "networks"],
-    ["data", "visualization", "tools"],
-]
-
-scorer = BayesianBM25Scorer(k1=1.2, b=0.75, method="lucene", base_rate="auto")
-scorer.index(corpus_tokens, show_progress=False)
-
-doc_ids, probabilities = scorer.retrieve([["machine", "learning"]], k=3)
-```
-
-### Per-Query Calibration
+### Per-Query Calibration (Recommended)
 
 ```python
 from bayesian_bm25 import BayesianBM25Scorer
@@ -202,6 +174,87 @@ probabilities = calibration.probability(retrieved_similarities)
 
 `tail_scale()` returns zero when fewer than two scores or a tied head leave the slope undefined. The caller must supply a meaningful alternative scale in that case. A top-k list can supply tail units; it cannot supply the unseen population's probability mass. `population_size` with a common unscored score is appropriate only when that score is known, such as a lexical non-match.
 
+### Multi-Signal Hybrid Pipeline & Answerability Gate
+
+```python
+import numpy as np
+from bayesian_bm25 import (
+    ConstantQueryPriorProvider,
+    HybridEvidencePipeline,
+    QueryPrior,
+)
+
+# Combine BM25, dense similarities (tail units), and an extra signal (e.g. reranker)
+pipeline = HybridEvidencePipeline(
+    fusion="pooled",
+    alpha="correlation",           # Theorem 5.8 correlation-aware scaling
+    dense_unit="tail",
+    tail_depth=100,
+    ceiling=0.7,
+    prior_provider=ConstantQueryPriorProvider(
+        QueryPrior(expected_relevant=2.0, ceiling=0.7, answerable_probability=0.9)
+    ),
+)
+
+rng = np.random.default_rng(0)
+bm25_scores = np.where(rng.random(500) < 0.25, rng.gamma(2.0, 2.5, size=500), 0.0)
+dense_sims = rng.normal(0.2, 0.12, size=500)
+rerank_logits = rng.normal(-2.0, 1.5, size=500)
+
+result, lex_cal, den_cal = pipeline.fuse_lexical_dense(
+    bm25_scores,
+    dense_sims,
+    extra_signals={"reranker": rerank_logits},
+    query="example query",
+)
+# Rank by result.ranking_scores (never saturates); threshold on result.probabilities
+top_docs = np.argsort(-result.ranking_scores)[:5]
+```
+
+See [examples/multi_signal_hybrid.py](examples/multi_signal_hybrid.py) for a complete walkthrough including 30-judgment ceiling estimation and unanswerable query gating.
+
+### Sub-Linear Calibration & Pruned Retrieval
+
+```python
+from bayesian_bm25 import BayesianBM25Scorer
+
+scorer = BayesianBM25Scorer(
+    k1=1.2, b=0.75, method="lucene",
+    calibration="query",
+    intercept_method="factorized",  # O(|q|) intercept via TermIndexStatistics
+    expected_relevant=1.0,
+)
+scorer.index(corpus_tokens, show_progress=False)
+
+# Exact Block-Max WAND pruning in latent ranking-score units
+doc_ids, probs, stats = scorer.retrieve_pruned(
+    ["machine", "learning"], k=3, block_size=128,
+)
+```
+
+### Judgment-Based Ceiling and Slope Fitting
+
+```python
+import numpy as np
+from bayesian_bm25 import (
+    estimate_ceiling_from_judgments,
+    fit_ceiling_and_slope,
+    select_judgment_strata,
+)
+
+# Select up to 30 documents per stratum across [0.9, 1], [0.3, 0.9), [0.03, 0.3)
+strata = select_judgment_strata(uncalibrated_probs, per_stratum=30, seed=42)
+
+# Remark 3.27: exact observed fraction in the sure stratum (no shrinkage/pseudocount)
+ceil_est = estimate_ceiling_from_judgments(sure_labels, probabilities=sure_probs)
+
+# Section 3.9 / 6.8: grid MLE over (ceiling, slope) using LogisticPopulation quadrature
+fitted = fit_ceiling_and_slope(
+    population_evidences, query_indices, doc_indices, labels,
+    expected_relevant=1.5, mode="both",
+)
+```
+
 ### Ranking and Fusing on Log-Odds
 
 ```python
@@ -247,60 +300,54 @@ documents = [
 scorer = MultiFieldScorer(
     fields=["title", "body"],
     field_weights={"title": 0.4, "body": 0.6},
+    calibration="query",
+    alpha="correlation",
+    expected_relevant=1.5,
     k1=1.2, b=0.75, method="lucene",
 )
 scorer.index(documents, show_progress=False)
-doc_ids, probabilities = scorer.retrieve(["bayesian", "search"], k=3)
+result = scorer.retrieve(["bayesian", "search"], k=3, explain=True)
 ```
 
-### Combining Multiple Signals
+### Legacy Corpus-Mode Transform & Cosine Rescaling
+
+The corpus-level transform (`BayesianProbabilityTransform`) and linear cosine rescaling (`cosine_to_probability`) remain available for backward compatibility and baseline comparisons. For new applications, prefer `calibrate_query()`, `BayesianBM25Scorer(calibration="query")`, and `HybridEvidencePipeline`.
 
 ```python
 import numpy as np
-from bayesian_bm25 import log_odds_conjunction, prob_and, prob_not, prob_or
+from bayesian_bm25 import (
+    BayesianBM25Scorer,
+    BayesianProbabilityTransform,
+    cosine_to_probability,
+    log_odds_conjunction,
+    prob_and,
+    prob_not,
+    prob_or,
+)
 
+# Corpus-level score-to-probability transform
+transform = BayesianProbabilityTransform(alpha=1.5, beta=1.0, base_rate=0.01)
+scores = np.array([0.5, 1.0, 1.5, 2.0, 3.0])
+tfs = np.array([1, 2, 3, 5, 8])
+doc_len_ratios = np.array([0.3, 0.5, 0.8, 1.0, 1.5])
+probabilities = transform.score_to_probability(scores, tfs, doc_len_ratios)
+
+# Corpus-mode scorer (default calibration="corpus" for backward compatibility)
+scorer = BayesianBM25Scorer(k1=1.2, b=0.75, method="lucene", base_rate="auto")
+scorer.index(corpus_tokens, show_progress=False)
+doc_ids, corpus_probs = scorer.retrieve([["machine", "learning"]], k=3)
+
+# Boolean probability operators & legacy cosine rescaling (not calibrated probabilities)
 signals = np.array([0.85, 0.70, 0.60])
+prob_and(signals)                                    # 0.357 (shrinkage)
+log_odds_conjunction(signals)                        # 0.773 (agreement-aware)
+prob_and(np.array([0.90, prob_not(0.75)]))           # 0.225 (AND NOT)
 
-prob_and(signals)                # 0.357 (shrinkage problem)
-log_odds_conjunction(signals)    # 0.773 (agreement-aware)
-
-# Exclusion query: "python AND NOT java"
-p_python, p_java = 0.90, 0.75
-prob_and(np.array([p_python, prob_not(p_java)]))  # 0.225
-```
-
-### Hybrid Text + Vector Search
-
-```python
-import numpy as np
-from bayesian_bm25 import cosine_to_probability, log_odds_conjunction
-
-# BM25 probabilities (from Bayesian BM25)
 bm25_probs = np.array([0.85, 0.60, 0.40])
-
-# Vector search cosine similarities -> probabilities
-cosine_scores = np.array([0.92, 0.35, 0.70])
-vector_probs = cosine_to_probability(cosine_scores)  # [0.96, 0.675, 0.85]
-
-# Fuse with reliability weights (BM25 weight=0.6, vector weight=0.4)
+vector_probs = cosine_to_probability(np.array([0.92, 0.35, 0.70]))
 stacked = np.stack([bm25_probs, vector_probs], axis=-1)
-fused = log_odds_conjunction(stacked, weights=np.array([0.6, 0.4]))
-
-# Fuse with weights and confidence scaling (alpha + weights compose)
 fused = log_odds_conjunction(stacked, alpha=0.5, weights=np.array([0.6, 0.4]))
-
-# Gated fusion: ReLU/Swish/GELU/Softplus activation in logit space (Jeong, 2026b, Theorems 6.5-6.8)
-fused_relu = log_odds_conjunction(stacked, gating="relu")         # MAP estimation
-fused_swish = log_odds_conjunction(stacked, gating="swish")       # Bayes estimation
-fused_gelu = log_odds_conjunction(stacked, gating="gelu")         # Gaussian noise model
-fused_softplus = log_odds_conjunction(stacked, gating="softplus") # evidence-preserving
-
-# Generalized beta controls gate sharpness (Theorem 6.7.6)
-# beta -> 0: x/2 (maximum ignorance), beta=1: standard form, beta -> inf: ReLU
-fused_soft = log_odds_conjunction(stacked, gating="swish", gating_beta=0.5)
-
-# Softplus for small datasets: preserves all evidence (Remark 6.5.4)
-# softplus(x) > x for all finite x, so consider lower alpha to compensate
+fused_swish = log_odds_conjunction(stacked, gating="swish", gating_beta=0.5)
 fused_sp = log_odds_conjunction(stacked, gating="softplus", gating_beta=2.0)
 ```
 
@@ -943,6 +990,10 @@ Additional benchmarks (no external datasets required):
 - `python benchmarks/bmw_upper_bound.py` -- BMW block-max vs global WAND tightness, pruning rate, block size sensitivity
 - `python benchmarks/neural_calibration.py` -- Platt vs isotonic calibration accuracy, hybrid fusion quality, timing
 - `python benchmarks/multi_head_attention.py` -- multi-head vs single-head quality, pruning safety/efficiency, head diversity
+- `python -m benchmarks.hnsw_ablation --synthetic` -- exact vs IVF vs HNSW index-derived density priors and backgrounds
+- `python -m benchmarks.multi_signal_fusion` -- 4-signal fusion (BM25, dense tail units, calibrated reranker, correlated weak signal) with answerability gating
+- `python -m benchmarks.additional.pruned_latency --synthetic` -- exact exhaustive vs BMW `retrieve_pruned()` (`factorized` & `tail_sample`) and IVF query-background latency
+- `python -m benchmarks.additional.holdout_eval --synthetic` -- frozen-protocol out-of-domain evaluator with SHA-256 fingerprint and dev-collection guard
 
 ## Citation
 
@@ -980,10 +1031,10 @@ If you use this work, please cite the following papers:
   url       = {https://doi.org/10.5281/zenodo.19181568}
 }
 
-@preprint{Jeong2026UnifiedHybrid,
+@preprint{Jeong2026FromScoresToEvidence,
   author    = {Jeong, Jaepil},
-  title     = {A Unified {Bayesian} Framework for Hybrid Search: Calibration
-               and Log-Odds Fusion of Lexical and Vector Retrieval},
+  title     = {From Scores to Evidence: {Bayesian} Calibration and Identifiability
+               in Hybrid Retrieval},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.20768747},

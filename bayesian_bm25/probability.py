@@ -67,6 +67,7 @@ class BayesianProbabilityTransform:
     """
 
     _VALID_MODES = ("balanced", "prior_aware", "prior_free")
+    _VALID_FIT_METHODS = ("gradient", "newton")
 
     def __init__(
         self,
@@ -326,6 +327,109 @@ class BayesianProbabilityTransform:
         l_max = self.likelihood(bm25_upper_bound)
         return self.posterior(l_max, p_max, base_rate=self.base_rate)
 
+    def _prior_log_odds_for_training(
+        self,
+        scores: np.ndarray,
+        tfs: np.ndarray,
+        doc_len_ratios: np.ndarray,
+    ) -> np.ndarray:
+        """Additive prior log-odds term used by prior_aware training."""
+        if self._prior_fn is not None:
+            priors = _clamp_probability(
+                np.asarray(self._prior_fn(scores, tfs, doc_len_ratios), dtype=np.float64)
+            )
+        else:
+            priors = np.asarray(self.composite_prior(tfs, doc_len_ratios), dtype=np.float64)
+        offset = np.asarray(logit(priors), dtype=np.float64)
+        if self._logit_base_rate is not None:
+            offset = offset + self._logit_base_rate
+        return offset
+
+    @staticmethod
+    def _fit_newton(
+        scores: np.ndarray,
+        labels: np.ndarray,
+        weights: np.ndarray,
+        offset_logits: np.ndarray,
+        max_iterations: int,
+        tolerance: float,
+    ) -> tuple[float, float]:
+        """Newton's method with backtracking on standardized scores.
+
+        Fits ``logit P = u * z + v + offset_logits`` where
+        ``z = (scores - mean) / std``, then maps back to ``(alpha, beta)``
+        with ``alpha >= _ALPHA_MIN``.
+        """
+        w = weights / float(np.sum(weights))
+        mean = float(np.sum(w * scores))
+        std = float(np.sqrt(np.sum(w * (scores - mean) ** 2)))
+
+        if not (std > 0.0):
+            # Constant score: fix alpha at _ALPHA_MIN and solve 1D intercept.
+            alpha = _ALPHA_MIN
+            v = 0.0
+            for _ in range(max_iterations):
+                p = np.asarray(sigmoid(v + offset_logits), dtype=np.float64)
+                grad = float(np.sum(w * (p - labels)))
+                hess = float(np.sum(w * p * (1.0 - p)))
+                step = grad / hess if hess > 1e-300 else grad
+                v_new = v - step
+                if abs(v_new - v) < tolerance:
+                    v = v_new
+                    break
+                v = v_new
+            return alpha, mean - v / alpha
+
+        z = (scores - mean) / std
+
+        def loss(u_val: float, v_val: float) -> float:
+            logits = u_val * z + v_val + offset_logits
+            return float(np.sum(w * (np.logaddexp(0.0, logits) - labels * logits)))
+
+        pos_rate = float(_clamp_probability(float(np.sum(w * labels))))
+        u = 0.0
+        v = float(np.log(pos_rate / (1.0 - pos_rate)) - np.sum(w * offset_logits))
+        current_loss = loss(u, v)
+
+        for _ in range(max_iterations):
+            logits = u * z + v + offset_logits
+            pred = np.asarray(sigmoid(logits), dtype=np.float64)
+            err = w * (pred - labels)
+            curv = w * pred * (1.0 - pred)
+
+            grad_u = float(np.sum(err * z))
+            grad_v = float(np.sum(err))
+            h_uu = float(np.sum(curv * z * z))
+            h_uv = float(np.sum(curv * z))
+            h_vv = float(np.sum(curv))
+
+            det = h_uu * h_vv - h_uv * h_uv
+            if det > 1e-300:
+                step_u = (h_vv * grad_u - h_uv * grad_v) / det
+                step_v = (h_uu * grad_v - h_uv * grad_u) / det
+            else:
+                step_u, step_v = grad_u, grad_v
+
+            slope = grad_u * step_u + grad_v * step_v
+            step_size = 1.0
+            new_u, new_v = u - step_u, v - step_v
+            new_loss = loss(new_u, new_v)
+            while new_loss > current_loss - 1e-4 * step_size * slope and step_size > 1e-12:
+                step_size *= 0.5
+                new_u = u - step_size * step_u
+                new_v = v - step_size * step_v
+                new_loss = loss(new_u, new_v)
+
+            change = max(abs(new_u - u), abs(new_v - v))
+            if new_loss <= current_loss:
+                u, v, current_loss = new_u, new_v, new_loss
+            if change < tolerance or current_loss < 1e-12:
+                break
+
+        alpha = max(u / std, _ALPHA_MIN)
+        beta = mean - v / alpha
+        return float(alpha), float(beta)
+
     def fit(
         self,
         scores: np.ndarray,
@@ -337,18 +441,18 @@ class BayesianProbabilityTransform:
         mode: str = "balanced",
         tfs: np.ndarray | None = None,
         doc_len_ratios: np.ndarray | None = None,
+        method: str = "gradient",
     ) -> None:
-        """Learn alpha and beta via gradient descent (Algorithm 8.3.1).
+        """Learn alpha and beta by minimising binary cross-entropy.
 
-        Minimises binary cross-entropy using simple gradient descent.
         Three training modes are supported (C1/C2/C3 conditions):
 
         - ``"balanced"`` (C1, default): trains on the sigmoid likelihood
           pred = sigmoid(alpha*(s-beta)).
         - ``"prior_aware"`` (C2): trains on the full Bayesian posterior
-          pred = L*p / (L*p + (1-L)*(1-p)) where L is the sigmoid
-          likelihood and p is the composite prior.  Requires ``tfs``
-          and ``doc_len_ratios``.
+          pred = sigmoid(alpha*(s-beta) + logit(prior) [+ logit(base_rate)])
+          using ``prior_fn`` when set or the composite prior otherwise.
+          Requires ``tfs`` and ``doc_len_ratios``.
         - ``"prior_free"`` (C3): same training as balanced, but at
           inference time ``score_to_probability`` uses prior=0.5
           (posterior = likelihood).
@@ -358,7 +462,7 @@ class BayesianProbabilityTransform:
         scores : array of BM25 scores
         labels : array of binary relevance labels (0 or 1)
         learning_rate : step size for gradient updates
-        max_iterations : maximum number of gradient descent steps
+        max_iterations : maximum number of optimization steps
         tolerance : convergence threshold on parameter change
         mode : str
             Training mode: "balanced", "prior_aware", or "prior_free".
@@ -367,10 +471,17 @@ class BayesianProbabilityTransform:
         doc_len_ratios : array or None
             Document length ratios (doc_len / avgdl) per sample.
             Required when mode="prior_aware".
+        method : str
+            Optimization method: ``"gradient"`` (default) or ``"newton"``
+            (well-conditioned Newton's method on standardized scores).
         """
         if mode not in self._VALID_MODES:
             raise ValueError(
                 f"mode must be one of {self._VALID_MODES}, got {mode!r}"
+            )
+        if method not in self._VALID_FIT_METHODS:
+            raise ValueError(
+                f"method must be one of {self._VALID_FIT_METHODS}, got {method!r}"
             )
         if mode == "prior_aware" and (tfs is None or doc_len_ratios is None):
             raise ValueError(
@@ -380,63 +491,51 @@ class BayesianProbabilityTransform:
         scores = np.asarray(scores, dtype=np.float64)
         labels = np.asarray(labels, dtype=np.float64)
 
-        priors: np.ndarray | None = None
+        offset_logits = np.zeros_like(scores, dtype=np.float64)
         if mode == "prior_aware":
             tfs_arr = np.asarray(tfs, dtype=np.float64)
             dlr_arr = np.asarray(doc_len_ratios, dtype=np.float64)
-            priors = np.asarray(
-                self.composite_prior(tfs_arr, dlr_arr), dtype=np.float64
+            offset_logits = self._prior_log_odds_for_training(scores, tfs_arr, dlr_arr)
+
+        if method == "newton":
+            alpha, beta = self._fit_newton(
+                scores, labels, np.ones_like(scores), offset_logits,
+                max_iterations, tolerance,
             )
+        else:
+            alpha = self.alpha
+            beta = self.beta
 
-        alpha = self.alpha
-        beta = self.beta
-
-        for _ in range(max_iterations):
-            L = _clamp_probability(sigmoid(alpha * (scores - beta)))
-
-            if mode == "prior_aware":
-                # Posterior: P = L*p / (L*p + (1-L)*(1-p))
-                p = priors
-                denom = L * p + (1.0 - L) * (1.0 - p)
-                predicted = _clamp_probability(L * p / denom)
-
-                # Chain rule: dBCE/dalpha = (P - y) * dP/dL * dL/dalpha
-                # dP/dL = p*(1-p) / denom^2
-                # dL/dalpha = L*(1-L)*(s-beta)
-                # dL/dbeta  = -L*(1-L)*alpha
-                dP_dL = p * (1.0 - p) / (denom ** 2)
-                dL_dalpha = L * (1.0 - L) * (scores - beta)
-                dL_dbeta = -L * (1.0 - L) * alpha
-
-                error = predicted - labels
-                grad_alpha = np.mean(error * dP_dL * dL_dalpha)
-                grad_beta = np.mean(error * dP_dL * dL_dbeta)
-            else:
-                # balanced or prior_free: train on sigmoid likelihood
-                predicted = L
+            for _ in range(max_iterations):
+                # Under the canonical Bernoulli link, P = sigmoid(alpha*(s-beta) + offset),
+                # the exact BCE gradients are:
+                #   dBCE/dalpha = mean((P - y) * (s - beta))
+                #   dBCE/dbeta  = mean((P - y) * (-alpha))
+                logits = alpha * (scores - beta) + offset_logits
+                predicted = _clamp_probability(sigmoid(logits))
                 error = predicted - labels
                 grad_alpha = np.mean(error * (scores - beta))
                 grad_beta = np.mean(error * (-alpha))
 
-            new_alpha = alpha - learning_rate * grad_alpha
-            new_beta = beta - learning_rate * grad_beta
+                new_alpha = alpha - learning_rate * grad_alpha
+                new_beta = beta - learning_rate * grad_beta
 
-            if abs(new_alpha - alpha) < tolerance and abs(new_beta - beta) < tolerance:
+                if abs(new_alpha - alpha) < tolerance and abs(new_beta - beta) < tolerance:
+                    alpha = new_alpha
+                    beta = new_beta
+                    break
+
                 alpha = new_alpha
                 beta = new_beta
-                break
 
-            alpha = new_alpha
-            beta = new_beta
-
-        self.alpha = alpha
-        self.beta = beta
+        self.alpha = float(alpha)
+        self.beta = float(beta)
         self._training_mode = mode
         self._n_updates = 0
         self._grad_alpha_ema = 0.0
         self._grad_beta_ema = 0.0
-        self._alpha_avg = alpha
-        self._beta_avg = beta
+        self._alpha_avg = self.alpha
+        self._beta_avg = self.beta
 
     def update(
         self,
@@ -507,27 +606,17 @@ class BayesianProbabilityTransform:
         score = np.atleast_1d(np.asarray(score, dtype=np.float64))
         label = np.atleast_1d(np.asarray(label, dtype=np.float64))
 
-        L = _clamp_probability(sigmoid(self.alpha * (score - self.beta)))
-
+        offset_logits = np.zeros_like(score, dtype=np.float64)
         if effective_mode == "prior_aware":
             tf_arr = np.atleast_1d(np.asarray(tf, dtype=np.float64))
             dlr_arr = np.atleast_1d(np.asarray(doc_len_ratio, dtype=np.float64))
-            p = np.asarray(self.composite_prior(tf_arr, dlr_arr), dtype=np.float64)
-            denom = L * p + (1.0 - L) * (1.0 - p)
-            predicted = _clamp_probability(L * p / denom)
+            offset_logits = self._prior_log_odds_for_training(score, tf_arr, dlr_arr)
 
-            dP_dL = p * (1.0 - p) / (denom ** 2)
-            dL_dalpha = L * (1.0 - L) * (score - self.beta)
-            dL_dbeta = -L * (1.0 - L) * self.alpha
-
-            error = predicted - label
-            grad_alpha = float(np.mean(error * dP_dL * dL_dalpha))
-            grad_beta = float(np.mean(error * dP_dL * dL_dbeta))
-        else:
-            predicted = L
-            error = predicted - label
-            grad_alpha = float(np.mean(error * (score - self.beta)))
-            grad_beta = float(np.mean(error * (-self.alpha)))
+        logits = self.alpha * (score - self.beta) + offset_logits
+        predicted = _clamp_probability(sigmoid(logits))
+        error = predicted - label
+        grad_alpha = float(np.mean(error * (score - self.beta)))
+        grad_beta = float(np.mean(error * (-self.alpha)))
 
         if mode is not None:
             self._training_mode = effective_mode

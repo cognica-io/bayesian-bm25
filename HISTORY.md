@@ -1,5 +1,31 @@
 # History
 
+## 0.13.0 (2026-12-04)
+
+### Correctness & Numerical Stability
+- Fix `prior_aware` (C2) binary cross-entropy gradient in `BayesianProbabilityTransform.fit()`, `BayesianProbabilityTransform.update()`, and `TemporalBayesianTransform.fit()`: removed the spurious extra `P * (1 - P)` factor so optimization minimizes exact BCE rather than squared error, and integrated `prior_fn` and `base_rate` into `prior_aware` training.
+- Add `method="newton"` (damped Newton's method on standardized scores with backtracking) to `BayesianProbabilityTransform.fit()` and `TemporalBayesianTransform.fit()`; accept `prior_fn` in `TemporalBayesianTransform.__init__()`.
+- Extend `BlockMaxIndex` with `build_sparse()` (CSR postings without dense matrix allocation), multi-term `query_block_upper_bound()`, and unsaturated log-odds / latent-ranking-score block bounds (`bayesian_block_upper_bound_log_odds()`, `bayesian_block_upper_bound_ranking_score()`, `query_block_upper_bound_log_odds()`, `query_block_upper_bound_ranking_score()`) for both `QueryCalibration` and `BayesianProbabilityTransform`.
+- Convert `VectorProbabilityTransform` GMM E-step to log-space (`_log_gaussian_pdf` + `logaddexp`) to prevent underflow in extreme tails, add unsaturated `ranking_score()` and `ranking_score_with_sample()` for exact marginal posteriors, and validate inputs in `ivf_density_prior()`.
+- Fix `FusionDebugger.trace_calibrated_vector()` to evaluate the calibrator's actual background model (`_log_background_density`) in log-space, add `trace_evidence_document()`, and display `ceiling`, `ranking_score`, unsaturated `posterior_log_odds`, calibrated vector fields, and source/target priors in `format_trace()`.
+- Make `IsotonicCalibrator.fit()` tie-order-invariant with optional `sample_weight`, vectorize `calibrate()` via `np.interp`, and add `log_odds()`.
+- Make `benchmarks.utils` import `ir_datasets` lazily inside `load_beir_dataset()` so importing benchmark helpers works in isolated environments.
+
+### New Library APIs (*From Scores to Evidence*)
+- Add pure-NumPy `LogisticPopulation` (`bayesian_bm25.logistic_population`) with discrete Gaussian quadrature, Cauchy remainder bound, and automatic exact fallback (`benchmarks.logistic_population` now re-exports it).
+- Add judgment-based calibration module (`bayesian_bm25.judgment_calibration`): `JudgmentCalibrationResult`, `DEFAULT_CEILING_GRID`, `DEFAULT_SLOPE_GRID`, `select_judgment_strata()`, `estimate_ceiling_from_judgments()`, `fit_ceiling_and_slope()`, and `fit_standardized_slopes()` (pure-NumPy Schur-complement profiled MLE).
+- Add sub-linear lexical calibration and pruned retrieval: `TermIndexStatistics` (`build_from_csr`, `query_moments`, `factorized_cgf`, `factorized_calibration`), `calibrate_query_from_tail_sample()`, and `BayesianBM25Scorer` support for `intercept_method` (`"exact"`, `"dilute"`, `"tail_sample"`, `"factorized"`), `build_block_max_index()`, and `retrieve_pruned()`.
+- Add vector index statistics helpers (`bayesian_bm25.index_statistics`): `ivf_query_background_moments()`, `hnsw_trajectory_density_sample()`, `hnsw_edge_background_moments()`, and `hnsw_local_density_prior()`, with `SimpleIVF.query_background()` delegating to the library helper.
+- Add corpus identity and near-duplicate utilities (`bayesian_bm25.text_identity`): `CanonicalCorpus`, `deduplicate_corpus()`, `merge_alias_judgments()`, `exclude_query_copies()`, and `find_near_duplicates()`.
+- Add query-level prior and answerability gating API (`bayesian_bm25.query_prior`): `QueryPrior`, `QueryPriorProvider`, `ConstantQueryPriorProvider`, and `apply_answerability_gate()`.
+- Add `HybridEvidencePipeline` and `HybridFusionResult` (`bayesian_bm25.hybrid_pipeline`) for end-to-end 2+ signal evidence calibration, non-match inclusion, tail/bulk dense units, correlation-aware fusion (`pooled`, `additive`, `gaussian`), post-fusion count/ceiling solving, and answerability gating.
+- Bring `MultiFieldScorer` to parity with `BayesianBM25Scorer`: per-query `expected_relevant` / `kappa` / `ceiling` overrides, `retrieve(explain=True)`, and `alpha="correlation"` mode.
+
+### Benchmarks, Examples, Documentation & Packaging
+- Add `benchmarks/simple_hnsw.py`, `benchmarks/hnsw_ablation.py`, `benchmarks/multi_signal_fusion.py`, `benchmarks/additional/pruned_latency.py`, and `benchmarks/additional/holdout_eval.py`.
+- Update `examples/threshold_filtering.py`, `examples/multi_field_search.py`, and `examples/search_and_retrieve.py` to foreground per-query evidence calibration, and add `examples/multi_signal_hybrid.py`.
+- Fix `pyproject.toml` wheel packaging (`include = ["bayesian_bm25*"]`) so `benchmarks` is excluded from installed distributions.
+
 ## 0.12.1 (2026-03-23)
 
 - Add `log_loss()` metric to `bayesian_bm25.metrics` (Paper 3, Section 8.3)

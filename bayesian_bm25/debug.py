@@ -16,6 +16,7 @@ instance.  No dependency on ``bm25s``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -86,6 +87,9 @@ class VectorSignalTrace:
     f_G: float | None = None
     log_density_ratio: float | None = None
     calibration_method: str | None = None
+    background_kind: str | None = None
+    background_model: str | None = None
+    evidence: float | None = None
 
 
 @dataclass
@@ -285,41 +289,60 @@ class FusionDebugger:
         f_R: float | None = None,
         calibration_method: str | None = None,
         calibrator: object | None = None,
+        background_distances: np.ndarray | None = None,
+        bandwidth: float | None = None,
+        log_odds: float | None = None,
     ) -> VectorSignalTrace:
         """Trace a calibrated vector distance through the probability pipeline.
 
-        Parameters
-        ----------
-        distance : float
-            Vector distance/similarity value.
-        probability : float
-            Pre-computed calibrated probability from VectorProbabilityTransform.
-        f_R : float or None
-            Relevant-document density at the distance.
-        calibration_method : str or None
-            Method used for calibration (e.g., "kde", "gmm", "auto").
-        calibrator : VectorProbabilityTransform or None
-            If provided, f_G and log_density_ratio are computed from
-            the calibrator's background parameters.
+        Uses the calibrator's actual background model (marginal KDE or
+        Gaussian) in log space rather than unconditionally evaluating a
+        Gaussian density.
         """
         f_G = None
         log_ratio_val = None
+        background_kind = None
+        background_model = None
+        evidence_val = None
 
         if calibrator is not None:
-            from bayesian_bm25.vector_probability import _gaussian_pdf
-            mu_G = getattr(calibrator, "mu_G", None)
-            sigma_G = getattr(calibrator, "sigma_G", None)
-            if mu_G is not None and sigma_G is not None:
-                f_G = float(_gaussian_pdf(distance, mu_G, sigma_G))
-                if f_R is not None:
-                    from bayesian_bm25.probability import _EPSILON
-                    f_R_safe = max(f_R, _EPSILON)
-                    f_G_safe = max(f_G, _EPSILON)
-                    log_ratio_val = float(
-                        np.log(f_R_safe / f_G_safe)
-                    )
+            from bayesian_bm25.probability import _EPSILON
+            from bayesian_bm25.vector_probability import _log_gaussian_pdf
 
-        logit_val = float(logit(probability))
+            background_kind = getattr(calibrator, "background_kind", None)
+            background_model = getattr(calibrator, "background_model", None)
+            if background_distances is not None:
+                background_model = "kde"
+
+            log_f_G: float | None = None
+            if hasattr(calibrator, "_log_background_density"):
+                log_f_G = float(
+                    calibrator._log_background_density(
+                        np.array([distance], dtype=np.float64),
+                        background_distances,
+                        bandwidth,
+                    )[0]
+                )
+            else:
+                mu_G = getattr(calibrator, "mu_G", None)
+                sigma_G = getattr(calibrator, "sigma_G", None)
+                if mu_G is not None and sigma_G is not None:
+                    log_f_G = float(_log_gaussian_pdf(distance, mu_G, sigma_G))
+
+            if log_f_G is not None:
+                f_G = float(math.exp(max(log_f_G, -745.0)))
+                if f_R is not None:
+                    f_R_safe = max(f_R, _EPSILON)
+                    log_ratio_val = float(math.log(f_R_safe) - log_f_G)
+
+            prior_logit = getattr(calibrator, "_logit_base_rate", None)
+            if prior_logit is not None:
+                effective_lo = (
+                    float(log_odds) if log_odds is not None else float(logit(probability))
+                )
+                evidence_val = float(effective_lo - prior_logit)
+
+        logit_val = float(log_odds) if log_odds is not None else float(logit(probability))
 
         return VectorSignalTrace(
             cosine_score=distance,
@@ -330,6 +353,9 @@ class FusionDebugger:
             f_G=f_G,
             log_density_ratio=log_ratio_val,
             calibration_method=calibration_method,
+            background_kind=background_kind,
+            background_model=background_model,
+            evidence=evidence_val,
         )
 
     def trace_not(
@@ -660,6 +686,146 @@ class FusionDebugger:
             final_probability=fusion_trace.fused_probability,
         )
 
+    def trace_evidence_document(
+        self,
+        *,
+        lexical_calibration=None,
+        bm25_score: float | None = None,
+        tf: float = 0.0,
+        doc_len_ratio: float = 1.0,
+        dense_calibration=None,
+        dense_similarity: float | None = None,
+        vector_calibrator=None,
+        vector_distance: float | None = None,
+        vector_sample_distances: np.ndarray | None = None,
+        vector_kwargs: dict | None = None,
+        extra_evidence: dict[str, float] | None = None,
+        prior_logit: float | None = None,
+        alpha: float | None = 1.0,
+        weights: list[float] | np.ndarray | None = None,
+        post_fusion_calibration=None,
+        doc_id: str | int | None = None,
+    ) -> DocumentTrace:
+        """Trace a document through the Section 3-5 evidence pipeline.
+
+        Collects prior-free evidence from a query-calibrated lexical signal,
+        a tail-unit or density-ratio dense signal, and any additional named
+        evidence logits, adds or pools them with an explicit target prior,
+        and optionally applies a post-fusion count/ceiling model.
+        """
+        signals: dict[str, BM25SignalTrace | VectorSignalTrace] = {}
+        evidence_values: list[float] = []
+        source_priors: list[float] = []
+        names: list[str] = []
+
+        if lexical_calibration is not None:
+            if bm25_score is None:
+                raise ValueError("bm25_score is required when lexical_calibration is provided")
+            bm25_trace = self.trace_query_calibration(
+                lexical_calibration, float(bm25_score), float(tf), float(doc_len_ratio),
+            )
+            signals["BM25"] = bm25_trace
+            evidence_values.append(float(lexical_calibration.evidence(bm25_score)))
+            source_priors.append(float(lexical_calibration.prior_log_odds))
+            names.append("BM25")
+
+        if dense_calibration is not None:
+            if dense_similarity is None:
+                raise ValueError("dense_similarity is required with dense_calibration")
+            sim = float(dense_similarity)
+            d_prob = float(dense_calibration.probability(sim))
+            d_lo = float(dense_calibration.log_odds(sim))
+            d_ev = float(dense_calibration.evidence(sim))
+            signals["Vector"] = VectorSignalTrace(
+                cosine_score=sim,
+                probability=d_prob,
+                logit_probability=d_lo,
+                distance=1.0 - sim,
+                calibration_method="log_linear",
+                background_kind="population",
+                background_model="log_linear",
+                evidence=d_ev,
+            )
+            evidence_values.append(d_ev)
+            source_priors.append(float(dense_calibration.prior_log_odds))
+            names.append("Vector")
+        elif vector_calibrator is not None:
+            if vector_distance is None:
+                raise ValueError("vector_distance is required with vector_calibrator")
+            kwargs = dict(vector_kwargs or {})
+            dist = float(vector_distance)
+            if vector_sample_distances is not None:
+                v_lo = float(vector_calibrator.calibrate_with_sample(
+                    dist, vector_sample_distances, return_log_odds=True, **kwargs,
+                ))
+                v_ev = float(vector_calibrator.evidence_with_sample(
+                    dist, vector_sample_distances, **kwargs,
+                ))
+            else:
+                v_lo = float(vector_calibrator.calibrate(dist, return_log_odds=True, **kwargs))
+                v_ev = float(vector_calibrator.evidence(dist, **kwargs))
+            v_prob = float(sigmoid(v_lo))
+            signals["Vector"] = self.trace_calibrated_vector(
+                dist,
+                v_prob,
+                calibration_method=kwargs.get("method", "auto"),
+                calibrator=vector_calibrator,
+                background_distances=kwargs.get("background_distances"),
+                log_odds=v_lo,
+            )
+            evidence_values.append(v_ev)
+            source_priors.append(float(vector_calibrator._logit_base_rate))
+            names.append("Vector")
+
+        if extra_evidence:
+            for sig_name, ev_val in extra_evidence.items():
+                ev_f = float(ev_val)
+                signals[sig_name] = VectorSignalTrace(
+                    cosine_score=ev_f,
+                    probability=float(sigmoid(ev_f)),
+                    logit_probability=ev_f,
+                    calibration_method="evidence",
+                    evidence=ev_f,
+                )
+                evidence_values.append(ev_f)
+                source_priors.append(0.0)
+                names.append(sig_name)
+
+        if not evidence_values:
+            raise ValueError("At least one evidence signal must be provided")
+
+        target_prior = (
+            float(prior_logit)
+            if prior_logit is not None
+            else (source_priors[0] if source_priors else 0.0)
+        )
+        # Reconstruct source posteriors so FusionTrace records explicit prior removal.
+        source_posteriors = [e + p for e, p in zip(evidence_values, source_priors, strict=True)]
+        fusion_trace = self.trace_fusion(
+            source_posteriors,
+            names=names,
+            method="log_odds",
+            alpha=alpha,
+            weights=weights,
+            from_log_odds=True,
+            input_prior_log_odds=np.array(source_priors, dtype=np.float64),
+            prior_logit=target_prior,
+        )
+
+        final_prob = fusion_trace.fused_probability
+        if post_fusion_calibration is not None and fusion_trace.posterior_log_odds is not None:
+            raw_fused = fusion_trace.scaled_logit if fusion_trace.scaled_logit is not None else 0.0
+            fusion_trace.posterior_log_odds = float(post_fusion_calibration.log_odds(raw_fused))
+            fusion_trace.fused_probability = float(post_fusion_calibration.probability(raw_fused))
+            final_prob = fusion_trace.fused_probability
+
+        return DocumentTrace(
+            doc_id=doc_id,
+            signals=signals,
+            fusion=fusion_trace,
+            final_probability=final_prob,
+        )
+
     def compare(
         self,
         trace_a: DocumentTrace,
@@ -749,7 +915,21 @@ class FusionDebugger:
                 lines.append(
                     f"         composite_prior={sig.composite_prior:.3f}"
                 )
-                if sig.base_rate is not None:
+                if sig.ranking_score is not None:
+                    ceiling_note = (
+                        f", ceiling={sig.ceiling:.3f}" if sig.ceiling < 1.0 else ""
+                    )
+                    lines.append(
+                        f"         ranking_score={sig.ranking_score:.3f}{ceiling_note}"
+                    )
+                    if sig.base_rate is not None:
+                        lines.append(
+                            f"         with base_rate={sig.base_rate:.3f}:"
+                            f" posterior={sig.posterior:.3f}"
+                        )
+                    else:
+                        lines.append(f"         posterior={sig.posterior:.3f}")
+                elif sig.base_rate is not None:
                     # Show posterior without base_rate first, then with
                     posterior_no_br = float(
                         self._transform.posterior(
@@ -768,19 +948,49 @@ class FusionDebugger:
                         f"         posterior={sig.posterior:.3f}"
                     )
                 if verbose:
-                    lines.append(
-                        f"         logit(posterior)={float(logit(sig.posterior)):.3f}"
-                    )
+                    if sig.posterior_log_odds is not None:
+                        lines.append(
+                            f"         logit(posterior)={sig.posterior_log_odds:.3f}"
+                        )
+                    else:
+                        lines.append(
+                            f"         logit(posterior)={float(logit(sig.posterior)):.3f}"
+                        )
                 lines.append("")  # blank line
             elif isinstance(sig, VectorSignalTrace):
-                lines.append(
-                    f"  [{name}] cosine={sig.cosine_score:.3f}"
-                    f" -> prob={sig.probability:.3f}"
-                )
-                if verbose:
-                    lines.append(
-                        f"           logit(prob)={sig.logit_probability:.3f}"
+                if sig.distance is not None and sig.calibration_method is not None:
+                    bg_note = (
+                        f", bg={sig.background_model}"
+                        if sig.background_model is not None else ""
                     )
+                    lines.append(
+                        f"  [{name}] distance={sig.distance:.3f}"
+                        f" -> prob={sig.probability:.3f}"
+                        f" (method={sig.calibration_method}{bg_note})"
+                    )
+                    if verbose:
+                        if sig.f_R is not None and sig.f_G is not None:
+                            lines.append(
+                                f"           f_R={sig.f_R:.4g}, f_G={sig.f_G:.4g}"
+                            )
+                        if sig.log_density_ratio is not None:
+                            lines.append(
+                                f"           log_density_ratio={sig.log_density_ratio:.3f}"
+                            )
+                        if sig.evidence is not None:
+                            lines.append(f"           evidence={sig.evidence:.3f}")
+                        lines.append(
+                            f"           logit(prob)={sig.logit_probability:.3f}"
+                        )
+                else:
+                    lines.append(
+                        f"  [{name}] cosine={sig.cosine_score:.3f}"
+                        f" -> prob={sig.probability:.3f}"
+                    )
+                    if verbose:
+                        lines.append(
+                            f"           logit(prob)={sig.logit_probability:.3f}"
+                        )
                 lines.append("")
 
         # Fusion
@@ -808,6 +1018,13 @@ class FusionDebugger:
             if f.weights is not None:
                 weights_str = "[" + ", ".join(f"{w:.3f}" for w in f.weights) + "]"
                 lines.append(f"           weights={weights_str}")
+            if f.input_prior_log_odds is not None:
+                ip_str = "[" + ", ".join(f"{v:.3f}" for v in f.input_prior_log_odds) + "]"
+                lines.append(f"           input_prior_log_odds={ip_str}")
+            if f.prior_logit is not None:
+                lines.append(f"           prior_logit={f.prior_logit:.3f}")
+            if f.posterior_log_odds is not None:
+                lines.append(f"           posterior_log_odds={f.posterior_log_odds:.3f}")
             # prob_and intermediates
             if f.log_probs is not None:
                 lp_str = "[" + ", ".join(f"{v:.3f}" for v in f.log_probs) + "]"

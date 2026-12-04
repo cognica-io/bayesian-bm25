@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "Bayesian BM25"
 message: "If you use this software, please cite the following papers."
 type: software
-version: 0.12.1
-date-released: "2026-06-20"
+version: 0.13.0
+date-released: "2026-12-04"
 license: Apache-2.0
 repository-code: "https://github.com/cognica-io/bayesian-bm25"
 authors:
@@ -41,3 +41,13 @@ references:
       name: Zenodo
     doi: "10.5281/zenodo.19181568"
     url: "https://doi.org/10.5281/zenodo.19181568"
+  - type: article
+    title: "From Scores to Evidence: Bayesian Calibration and Identifiability in Hybrid Retrieval"
+    authors:
+      - family-names: Jeong
+        given-names: Jaepil
+    year: 2026
+    publisher:
+      name: Zenodo
+    doi: "10.5281/zenodo.20768747"
+    url: "https://doi.org/10.5281/zenodo.20768747"

@@ -32,6 +32,23 @@ from bayesian_bm25.fusion import (
     prob_not,
     prob_or,
 )
+from bayesian_bm25.hybrid_pipeline import HybridEvidencePipeline, HybridFusionResult
+from bayesian_bm25.index_statistics import (
+    hnsw_edge_background_moments,
+    hnsw_local_density_prior,
+    hnsw_trajectory_density_sample,
+    ivf_query_background_moments,
+)
+from bayesian_bm25.judgment_calibration import (
+    DEFAULT_CEILING_GRID,
+    DEFAULT_SLOPE_GRID,
+    JudgmentCalibrationResult,
+    estimate_ceiling_from_judgments,
+    fit_ceiling_and_slope,
+    fit_standardized_slopes,
+    select_judgment_strata,
+)
+from bayesian_bm25.logistic_population import LogisticPopulation
 from bayesian_bm25.metrics import (
     CalibrationReport,
     brier_score,
@@ -45,9 +62,24 @@ from bayesian_bm25.probability import BayesianProbabilityTransform
 from bayesian_bm25.query_calibration import (
     QueryCalibration,
     calibrate_query,
+    calibrate_query_from_tail_sample,
     score_dispersion,
 )
+from bayesian_bm25.query_prior import (
+    ConstantQueryPriorProvider,
+    QueryPrior,
+    QueryPriorProvider,
+    apply_answerability_gate,
+)
 from bayesian_bm25.tail_scale import tail_scale
+from bayesian_bm25.term_statistics import TermIndexStatistics
+from bayesian_bm25.text_identity import (
+    CanonicalCorpus,
+    deduplicate_corpus,
+    exclude_query_copies,
+    find_near_duplicates,
+    merge_alias_judgments,
+)
 
 __version__ = _metadata_version("bayesian-bm25")
 
@@ -58,41 +90,66 @@ __all__ = [
     "CalibrationReport",
     "CalibrationContext",
     "CalibrationAccumulator",
+    "CanonicalCorpus",
+    "ConstantQueryPriorProvider",
     "CountCalibration",
+    "DEFAULT_CEILING_GRID",
+    "DEFAULT_SLOPE_GRID",
+    "HybridEvidencePipeline",
+    "HybridFusionResult",
+    "JudgmentCalibrationResult",
     "LearnableLogOddsWeights",
+    "LogisticPopulation",
     "MultiHeadAttentionLogOddsWeights",
     "QueryCalibration",
+    "QueryPrior",
+    "QueryPriorProvider",
+    "TermIndexStatistics",
     "VectorProbabilityTransform",
+    "apply_answerability_gate",
     "balanced_log_odds_fusion",
     "brier_score",
     "calibrate_query",
+    "calibrate_query_from_tail_sample",
     "calibrate_count",
     "calibration_report",
     "calibration_report_from_log_odds",
     "confidence_exponent",
     "cosine_to_probability",
+    "deduplicate_corpus",
     "dilute_offset",
     "effective_signal_count",
+    "estimate_ceiling_from_judgments",
     "evidence_correlation",
     "evidence_upper_bound",
-    "fuse_evidence",
+    "exclude_query_copies",
     "expected_calibration_error",
     "expected_count",
+    "find_near_duplicates",
+    "fit_ceiling_and_slope",
+    "fit_standardized_slopes",
+    "fuse_evidence",
     "gaussian_evidence_weights",
-    "log_loss",
+    "hnsw_edge_background_moments",
+    "hnsw_local_density_prior",
+    "hnsw_trajectory_density_sample",
     "ivf_density_prior",
+    "ivf_query_background_moments",
     "knn_density_prior",
+    "log_loss",
     "log_odds_and",
     "log_odds_conjunction",
     "log_odds_fusion",
     "log_odds_not",
     "log_odds_or",
+    "merge_alias_judgments",
     "prob_and",
     "prob_not",
     "prob_or",
     "posterior_to_evidence",
     "reliability_diagram",
     "score_dispersion",
+    "select_judgment_strata",
     "solve_offset",
     "tail_scale",
 ]

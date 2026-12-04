@@ -4,106 +4,88 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Scenario: Multi-field search with probabilistic fusion.
+"""Scenario: Multi-field search with count-constrained evidence pooling.
 
-Search across title and body fields separately, then combine
-the probabilities using log-odds conjunction to get a unified
-relevance score.
+Uses ``MultiFieldScorer(calibration="query")`` so that:
+
+* Every field produces prior-free evidence for all documents (including
+  non-matching fields at score zero, avoiding the missing-signal offset
+  bias of Remark 3.10 and Section 5.6);
+* Field correlation is accounted for via ``alpha="correlation"``
+  (Theorem 5.8);
+* One final corpus count constraint and relevance ceiling are solved after
+  pooling across fields.
 
 Requires: pip install bayesian-bm25[scorer]
 """
 
-import numpy as np
+from bayesian_bm25 import MultiFieldScorer
 
-from bayesian_bm25 import log_odds_conjunction
-from bayesian_bm25.scorer import BayesianBM25Scorer
-
-# --- Document collection with title and body ---
-documents = [
-    {
-        "title": "introduction to machine learning",
-        "body": (
-            "machine learning is a branch of artificial intelligence "
-            "that focuses on building systems that learn from data"
-        ),
-    },
-    {
-        "title": "deep learning with neural networks",
-        "body": (
-            "deep learning uses multiple layers of neural networks "
-            "to model complex patterns in large datasets"
-        ),
-    },
-    {
-        "title": "python programming basics",
-        "body": (
-            "python is a versatile programming language used in "
-            "web development data science and machine learning"
-        ),
-    },
-    {
-        "title": "data science workflow",
-        "body": (
-            "a typical data science project involves data collection "
-            "cleaning analysis visualization and machine learning"
-        ),
-    },
-    {
-        "title": "natural language processing overview",
-        "body": (
-            "natural language processing uses machine learning "
-            "to help computers understand and generate human language"
-        ),
-    },
-    {
-        "title": "computer vision applications",
-        "body": (
-            "computer vision applies deep learning to image recognition "
-            "object detection and video analysis"
-        ),
-    },
+raw_documents = [
+    (
+        "introduction to machine learning",
+        "machine learning is a branch of artificial intelligence "
+        "that focuses on building systems that learn from data",
+    ),
+    (
+        "deep learning with neural networks",
+        "deep learning uses multiple layers of neural networks "
+        "to model complex patterns in large datasets",
+    ),
+    (
+        "python programming basics",
+        "python is a versatile programming language used in "
+        "web development data science and machine learning",
+    ),
+    (
+        "data science workflow",
+        "a typical data science project involves data collection "
+        "cleaning analysis visualization and machine learning",
+    ),
+    (
+        "natural language processing overview",
+        "natural language processing uses machine learning "
+        "to help computers understand and generate human language",
+    ),
+    (
+        "computer vision applications",
+        "computer vision applies deep learning to image recognition "
+        "object detection and video analysis",
+    ),
 ]
+documents = [{"title": title.split(), "body": body.split()} for title, body in raw_documents]
 
-# --- Build separate indexes for title and body ---
-title_tokens = [doc["title"].split() for doc in documents]
-body_tokens = [doc["body"].split() for doc in documents]
+scorer = MultiFieldScorer(
+    fields=["title", "body"],
+    field_weights={"title": 0.4, "body": 0.6},
+    alpha="correlation",
+    k1=1.2,
+    b=0.75,
+    method="lucene",
+    calibration="query",
+    expected_relevant=1.5,
+    ceiling=0.8,
+)
+scorer.index(documents, show_progress=False)
 
-title_scorer = BayesianBM25Scorer(k1=1.2, b=0.75, method="lucene")
-title_scorer.index(title_tokens, show_progress=False)
+query_tokens = ["machine", "learning"]
+result = scorer.retrieve(query_tokens, k=len(documents), explain=True)
 
-body_scorer = BayesianBM25Scorer(k1=1.2, b=0.75, method="lucene")
-body_scorer.index(body_tokens, show_progress=False)
+print(f"Query: '{' '.join(query_tokens)}'")
+print(f"Sum of corpus probabilities: {scorer.get_probabilities(query_tokens).sum():.4f}")
+print(f"{'Rank':>4}  {'Doc':>3}  {'Prob':>7}  {'RankScore':>10}  Title")
+print("-" * 68)
+for rank, (did, prob, r_score) in enumerate(
+    zip(result.doc_ids[0], result.probabilities[0], result.ranking_scores[0], strict=True), 1,
+):
+    title = " ".join(documents[int(did)]["title"])
+    print(f"  {rank:>2}   {int(did):>3}  {float(prob):7.4f}  {float(r_score):+10.3f}  {title}")
 
-# --- Query ---
-query = "machine learning"
-query_tokens = query.split()
-
-title_probs = title_scorer.get_probabilities(query_tokens)
-body_probs = body_scorer.get_probabilities(query_tokens)
-
-print(f"Query: '{query}'\n")
-print(f"{'Doc':>3}  {'Title P':>8}  {'Body P':>8}  {'Combined':>8}  Title")
-print("-" * 70)
-
-combined_probs = np.zeros(len(documents))
-for i in range(len(documents)):
-    signals = []
-    if title_probs[i] > 0:
-        signals.append(title_probs[i])
-    if body_probs[i] > 0:
-        signals.append(body_probs[i])
-
-    if signals:
-        combined_probs[i] = log_odds_conjunction(np.array(signals))
-
-    print(
-        f"  {i}   {title_probs[i]:7.4f}   {body_probs[i]:7.4f}   "
-        f"{combined_probs[i]:7.4f}   {documents[i]['title']}"
-    )
-
-# --- Rank by combined probability ---
-ranked = np.argsort(-combined_probs)
-print("\nFinal ranking:")
-for rank, did in enumerate(ranked, 1):
-    if combined_probs[did] > 0:
-        print(f"  {rank}. [{combined_probs[did]:.4f}] {documents[did]['title']}")
+# Per-query override without rebuilding the index:
+doc_ids_tight, probs_tight = scorer.retrieve(
+    query_tokens, k=3, expected_relevant=1.0, ceiling=0.6,
+)
+print(
+    f"\nWith query override (expected_relevant=1.0, ceiling=0.6): "
+    f"top-3 docs={doc_ids_tight.tolist()}, probs={[round(float(p), 4) for p in probs_tight]}"
+)

@@ -106,9 +106,23 @@ python -m benchmarks.gap_duplicates
 
 `ceiling_slope --resume` requires matching protocol metadata. Intermediate grid caches include the encoder and dataset fingerprint. Quarter-corpus experiments hold original scores and units fixed; they do not establish transfer after reindexing. Query bootstrap intervals and judgment-draw variability are recorded separately. Benchmark stage totals include many experimental variants and fitting work; they are not serving latency.
 
+## Library APIs mapped to the paper
+
+The core `bayesian_bm25` package implements the full constructive pipeline in pure NumPy (with optional `bm25s` for `BayesianBM25Scorer` and `MultiFieldScorer`):
+
+| Paper section | Module | Primary APIs |
+| --- | --- | --- |
+| Sec. 3.1-3.2, 3.6-3.7 | `query_calibration.py`, `count_calibration.py`, `consistency.py` | `calibrate_query`, `calibrate_count`, `solve_offset`, `QueryCalibration`, `CountCalibration` |
+| Sec. 3.3-3.4 (sub-linear lexical calibration & BMW) | `term_statistics.py`, `query_calibration.py`, `block_max_index.py`, `scorer.py` | `TermIndexStatistics`, `calibrate_query_from_tail_sample`, `BlockMaxIndex.build_sparse`, `BayesianBM25Scorer.retrieve_pruned` |
+| Sec. 3.9, Prop. 3.22, Rem. 3.27, Sec. 6.8 | `judgment_calibration.py`, `logistic_population.py` | `select_judgment_strata`, `estimate_ceiling_from_judgments`, `fit_ceiling_and_slope`, `fit_standardized_slopes`, `LogisticPopulation` |
+| Sec. 4.1-4.7 (vector densities & ANN index stats) | `vector_probability.py`, `tail_scale.py`, `index_statistics.py` | `VectorProbabilityTransform`, `tail_scale`, `ivf_query_background_moments`, `hnsw_trajectory_density_sample`, `hnsw_edge_background_moments`, `hnsw_local_density_prior` |
+| Sec. 5.1-5.4 (evidence addition, pooling, correlation) | `evidence_fusion.py`, `fusion.py`, `hybrid_pipeline.py`, `multi_field.py` | `posterior_to_evidence`, `fuse_evidence`, `gaussian_evidence_weights`, `confidence_exponent`, `HybridEvidencePipeline`, `MultiFieldScorer(alpha="correlation")` |
+| Sec. 6.10 #1, #8 & Sec. 8 (query priors & text identity) | `query_prior.py`, `text_identity.py` | `QueryPrior`, `QueryPriorProvider`, `apply_answerability_gate`, `deduplicate_corpus`, `merge_alias_judgments`, `exclude_query_copies`, `find_near_duplicates` |
+| Sec. 6.1-6.9 (diagnostics & debugging) | `metrics.py`, `calibration_accumulator.py`, `debug.py` | `calibration_report_from_log_odds`, `CalibrationAccumulator`, `FusionDebugger.trace_evidence_document` |
+
 ## Additional experiments
 
-`benchmarks/additional/` contains experiments beyond the manuscript: equal-budget logistic and tuned convex baselines, jointly fitted slopes in tail units, alternative rank-tie handling, and query processing cost. The paper runners do not import or execute these experiments. Their outputs belong in `<results>/additional/`, separately from Tables 1 to 23 and the paper's measured quantities.
+`benchmarks/additional/` contains experiments beyond the manuscript: equal-budget logistic and tuned convex baselines, jointly fitted slopes in tail units, alternative rank-tie handling, query processing cost, pruned BMW/IVF serving latency, and frozen-protocol out-of-domain holdout evaluation. The paper runners do not import or execute these experiments. Their outputs belong in `<results>/additional/`, separately from Tables 1 to 23 and the paper's measured quantities.
 
 The equal-budget runner regenerates and verifies the exact saved query-document judgments before fitting its alternatives. Its convex weight and monotone logistic map use those same labels. These are additional comparisons, not corrections applied to the paper model.
 
@@ -117,6 +131,10 @@ python -m benchmarks.additional.equal_budget -d <beir> --paper-results <results>
 python -m benchmarks.additional.equal_budget -d <beir> --paper-results <results>/ceiling_slope_mpnet.json -o <results>/additional/same_budget_all-mpnet-base-v2.json
 python -m benchmarks.additional.calibration_cost -d <beir> --query-limit 50 -o <results>/additional/calibration_cost.json
 python -m benchmarks.additional.calibration_cost -d <beir> --query-limit 50 --model all-mpnet-base-v2 -o <results>/additional/calibration_cost_mpnet.json
+python -m benchmarks.additional.pruned_latency -d <beir> --dataset scifact --query-limit 50
+python -m benchmarks.additional.holdout_eval --synthetic
+python -m benchmarks.hnsw_ablation --synthetic
+python -m benchmarks.multi_signal_fusion
 python -m benchmarks.additional.tables --results <results> --out <results>/additional/tables
 ```
 

@@ -33,12 +33,15 @@ from bayesian_bm25.probability import BayesianProbabilityTransform, sigmoid
 from bayesian_bm25.query_calibration import (
     QueryCalibration,
     calibrate_query,
+    calibrate_query_from_tail_sample,
     score_dispersion,
 )
 from bayesian_bm25.retrieval_result import RetrievalResult
+from bayesian_bm25.term_statistics import TermIndexStatistics
 
 _VALID_BASE_RATE_METHODS = ("percentile", "mixture", "elbow")
 _VALID_CALIBRATIONS = ("corpus", "query")
+_VALID_INTERCEPT_METHODS = ("exact", "dilute", "tail_sample", "factorized")
 
 
 class BayesianBM25Scorer:
@@ -120,6 +123,8 @@ class BayesianBM25Scorer:
         expected_relevant: float | None = None,
         ceiling: float | None = None,
         calibration_context: CalibrationContext | None = None,
+        intercept_method: str = "exact",
+        tail_sample_size: int = 1000,
     ) -> None:
         supplied_count = expected_relevant is not None
         supplied_slope = kappa is not None
@@ -137,6 +142,13 @@ class BayesianBM25Scorer:
                 f"calibration must be one of {_VALID_CALIBRATIONS}, "
                 f"got {calibration!r}"
             )
+        if intercept_method not in _VALID_INTERCEPT_METHODS:
+            raise ValueError(
+                f"intercept_method must be one of {_VALID_INTERCEPT_METHODS}, "
+                f"got {intercept_method!r}"
+            )
+        if tail_sample_size < 1:
+            raise ValueError(f"tail_sample_size must be >= 1, got {tail_sample_size}")
         if not math.isfinite(kappa) or not (kappa > 0.0):
             raise ValueError(f"kappa must be positive and finite, got {kappa}")
         if not math.isfinite(expected_relevant) or not (expected_relevant > 0.0):
@@ -153,6 +165,8 @@ class BayesianBM25Scorer:
         self._user_base_rate = base_rate
         self._base_rate_method = base_rate_method
         self._calibration = calibration
+        self._intercept_method = intercept_method
+        self._tail_sample_size = int(tail_sample_size)
         self._kappa = float(kappa)
         self._expected_relevant = float(expected_relevant)
         self._ceiling = float(ceiling)
@@ -173,6 +187,8 @@ class BayesianBM25Scorer:
         self._avgdl: float | None = None
         self._corpus_tokens: list[list[str]] | None = None
         self._doc_token_sets: list[set[str]] | None = None
+        self._term_stats: TermIndexStatistics | None = None
+        self._block_max_cache: dict[int, BlockMaxIndex] = {}
 
     @property
     def num_docs(self) -> int:
@@ -220,6 +236,18 @@ class BayesianBM25Scorer:
         """Default posterior ceiling for per-query calibration."""
         return self._ceiling
 
+    @property
+    def intercept_method(self) -> str:
+        """Intercept calculation level: exact, dilute, tail_sample, or factorized."""
+        return self._intercept_method
+
+    @property
+    def term_statistics(self) -> TermIndexStatistics:
+        """Per-term index statistics computed during ``index()``."""
+        if self._term_stats is None:
+            raise RuntimeError("Call index() before accessing term_statistics.")
+        return self._term_stats
+
     def index(self, corpus_tokens: list[list[str]], show_progress: bool = True) -> None:
         """Build the BM25 index and compute document statistics.
 
@@ -264,6 +292,12 @@ class BayesianBM25Scorer:
         self._transform = BayesianProbabilityTransform(
             alpha=alpha, beta=beta, base_rate=base_rate
         )
+        self._term_stats = TermIndexStatistics.build_from_csr(
+            self._bm25.scores["indptr"],
+            self._bm25.scores["data"],
+            len(corpus_tokens),
+        )
+        self._block_max_cache.clear()
 
     def _sample_pseudo_query_scores(
         self, corpus_tokens: list[list[str]]
@@ -550,12 +584,24 @@ class BayesianBM25Scorer:
         ):
             scores = self._raw_scores(query)
             if calibrations is not None:
-                model = self._calibration_from_scores(
-                    scores,
-                    expected_relevant=None if expected_relevant is None else float(counts[q_idx]),
-                    kappa=None if kappa is None else float(slopes[q_idx]),
-                    ceiling=None if ceiling is None else float(ceilings[q_idx]),
-                )
+                if self._intercept_method == "factorized":
+                    model = self.factorized_calibration(
+                        query,
+                        expected_relevant=(
+                            None if expected_relevant is None else float(counts[q_idx])
+                        ),
+                        kappa=None if kappa is None else float(slopes[q_idx]),
+                        ceiling=None if ceiling is None else float(ceilings[q_idx]),
+                    )
+                else:
+                    model = self._calibration_from_scores(
+                        scores,
+                        expected_relevant=(
+                            None if expected_relevant is None else float(counts[q_idx])
+                        ),
+                        kappa=None if kappa is None else float(slopes[q_idx]),
+                        ceiling=None if ceiling is None else float(ceilings[q_idx]),
+                    )
                 calibrations.append(model)
                 ranking = np.asarray(model.ranking_score(scores))
                 log_odds = np.asarray(model.log_odds(scores))
@@ -650,35 +696,331 @@ class BayesianBM25Scorer:
         expected_relevant: float | None = None,
         kappa: float | None = None,
         ceiling: float | None = None,
+        intercept_method: str | None = None,
+        tail_sample_size: int | None = None,
+        seed: int = 42,
     ) -> QueryCalibration:
         """Per-query calibration parameters for one query.
 
-        Scores every document, sets the slope to ``kappa / sigma_q``
-        from the dispersion of the matching scores, and solves the count
-        constraint over the whole corpus for the offset.  Documents that
-        match no query term enter the constraint in closed form at score
-        zero.
+        Supports all three Section 3.3 cost levels via ``intercept_method``:
 
-        The result does not depend on the ``calibration`` mode of the
-        scorer, so the per-query parameters can be inspected even when
-        probabilities are produced with ``calibration="corpus"``.
-
-        Parameters
-        ----------
-        query_tokens : list of str
-            Tokens for a single query.
-
-        Returns
-        -------
-        QueryCalibration
-            Slope, offset and prevalence for this query.
+        - ``"exact"``: exhaustive scoring and exact count root;
+        - ``"dilute"``: exhaustive scoring and dilute closed-form offset;
+        - ``"tail_sample"``: top-k scores plus a uniform sample of unscored
+          documents weighted to ``num_docs``;
+        - ``"factorized"``: ``O(|q|)`` per-term index statistics without
+          reading posting lists.
         """
         if self._transform is None:
             raise RuntimeError("Call index() before calibrate_query().")
+        method = self._intercept_method if intercept_method is None else intercept_method
+        if method not in _VALID_INTERCEPT_METHODS:
+            raise ValueError(
+                f"intercept_method must be one of {_VALID_INTERCEPT_METHODS}, got {method!r}"
+            )
+        if method == "factorized":
+            return self.factorized_calibration(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
         scores = self._raw_scores(query_tokens)
         return self._calibration_from_scores(
-            scores, expected_relevant=expected_relevant, kappa=kappa, ceiling=ceiling,
+            scores,
+            expected_relevant=expected_relevant,
+            kappa=kappa,
+            ceiling=ceiling,
+            intercept_method=method,
+            tail_sample_size=tail_sample_size,
+            seed=seed,
         )
+
+    def factorized_calibration(
+        self,
+        query_tokens: list[str],
+        *,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+    ) -> QueryCalibration:
+        """Compute an ``O(|q|)`` factorized calibration from index statistics.
+
+        Requires no posting-list scan and provides immediate WAND /
+        Block-Max WAND pruning bounds (Sections 3.3, 3.4, and 3.7).
+        """
+        if self._transform is None or self._term_stats is None:
+            raise RuntimeError("Call index() before factorized_calibration().")
+        if not isinstance(query_tokens, list):
+            raise ValueError("query_tokens must be a list of tokens")
+        count = self._expected_relevant if expected_relevant is None else float(expected_relevant)
+        slope = self._kappa if kappa is None else float(kappa)
+        cap = self._ceiling if ceiling is None else float(ceiling)
+        token_ids = (
+            np.asarray(self._bm25.get_tokens_ids(query_tokens), dtype=np.int64)
+            if query_tokens
+            else np.empty(0, dtype=np.int64)
+        )
+        corpus_scale = 1.0 / self._transform.alpha
+        context = replace(
+            self._calibration_context,
+            reference_population="corpus_factorized",
+            count_source=(
+                self._calibration_context.count_source if expected_relevant is None else "supplied"
+            ),
+            slope_source=(
+                "factorized_index_statistics" if kappa is None else "supplied"
+            ),
+            ceiling_source=(
+                self._calibration_context.ceiling_source if ceiling is None else "supplied"
+            ),
+        )
+        return self._term_stats.factorized_calibration(
+            token_ids,
+            kappa=slope,
+            expected_relevant=count,
+            ceiling=cap,
+            fallback_scale=corpus_scale,
+            context=context,
+        )
+
+    def build_block_max_index(self, block_size: int = 128) -> BlockMaxIndex:
+        """Build (or return cached) sparse Block-Max index from BM25 postings."""
+        if self._transform is None:
+            raise RuntimeError("Call index() before build_block_max_index().")
+        if block_size not in self._block_max_cache:
+            bmi = BlockMaxIndex(block_size=block_size)
+            bmi.build_sparse(
+                self._bm25.scores["indptr"],
+                self._bm25.scores["indices"],
+                self._bm25.scores["data"],
+                self.num_docs,
+            )
+            self._block_max_cache[block_size] = bmi
+        return self._block_max_cache[block_size]
+
+    def _score_subset_from_postings(
+        self,
+        token_ids: np.ndarray,
+        counts: np.ndarray,
+        doc_ids: np.ndarray,
+    ) -> np.ndarray:
+        """Score an arbitrary sorted subset of doc IDs via posting binary search."""
+        if token_ids.size == 0 or doc_ids.size == 0:
+            return np.zeros(doc_ids.size, dtype=np.float64)
+        indptr = self._bm25.scores["indptr"]
+        indices = self._bm25.scores["indices"]
+        data = self._bm25.scores["data"]
+        out = np.zeros(doc_ids.size, dtype=np.float64)
+        for tid, mult in zip(token_ids, counts, strict=True):
+            start, end = int(indptr[tid]), int(indptr[tid + 1])
+            if end <= start:
+                continue
+            posting_docs = indices[start:end]
+            pos = np.searchsorted(posting_docs, doc_ids)
+            in_bounds = pos < posting_docs.size
+            matched = in_bounds.copy()
+            matched[in_bounds] = posting_docs[pos[in_bounds]] == doc_ids[in_bounds]
+            if np.any(matched):
+                out[matched] += float(mult) * data[start + pos[matched]]
+        return out
+
+    def retrieve_pruned(
+        self,
+        query_tokens: list[str],
+        k: int = 10,
+        *,
+        block_size: int = 128,
+        intercept_method: str = "factorized",
+        tail_sample_size: int | None = None,
+        expected_relevant: float | None = None,
+        kappa: float | None = None,
+        ceiling: float | None = None,
+        return_log_odds: bool = False,
+        seed: int = 42,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, float | int | QueryCalibration]]:
+        """Exact Block-Max WAND top-k retrieval in latent ranking-score space.
+
+        Uses ``BlockMaxIndex`` bounds mapped through
+        :meth:`QueryCalibration.upper_bound_ranking_score` (Theorem 3.20) to
+        skip entire posting blocks without evaluating their documents, while
+        producing the exact BM25 top-k ordering.
+
+        When ``intercept_method="factorized"`` (default), calibration takes
+        ``O(|q|)`` time before any block is touched. When
+        ``intercept_method="tail_sample"``, top-k retrieval is pruned first
+        and the offset is refined from the retrieved top-k plus a uniform
+        sample of unscored documents (Section 3.3 level 2) without scoring
+        the whole corpus.
+
+        Returns
+        -------
+        (doc_ids, values, stats)
+            Top-k document IDs, probabilities (or posterior log-odds if
+            ``return_log_odds=True``), and pruning/calibration diagnostics
+            (``blocks_total``, ``blocks_evaluated``, ``blocks_skipped``,
+            ``skip_rate``, ``calibration``).
+        """
+        if self._transform is None or self._term_stats is None:
+            raise RuntimeError("Call index() before retrieve_pruned().")
+        if intercept_method not in ("factorized", "tail_sample"):
+            raise ValueError("intercept_method must be 'factorized' or 'tail_sample'")
+        depth = operator.index(k)
+        if isinstance(k, bool) or depth < 1 or depth > self.num_docs:
+            raise ValueError("k must be a positive integer no larger than the corpus size")
+
+        bmi = self.build_block_max_index(block_size=block_size)
+        raw_tids = (
+            np.asarray(self._bm25.get_tokens_ids(query_tokens), dtype=np.int64)
+            if query_tokens
+            else np.empty(0, dtype=np.int64)
+        )
+        cal = self.factorized_calibration(
+            query_tokens,
+            expected_relevant=expected_relevant,
+            kappa=kappa,
+            ceiling=ceiling,
+        )
+
+        if raw_tids.size == 0:
+            selected = np.arange(depth, dtype=np.int64)
+            zero_scores = np.zeros(depth, dtype=np.float64)
+            out_vals = (
+                np.asarray(cal.log_odds(zero_scores), dtype=np.float64)
+                if return_log_odds
+                else np.asarray(cal.probability(zero_scores), dtype=np.float64)
+            )
+            return selected, out_vals, {
+                "blocks_total": bmi.n_blocks,
+                "blocks_evaluated": 0,
+                "blocks_skipped": bmi.n_blocks,
+                "skip_rate": 1.0,
+                "calibration": cal,
+            }
+
+        token_ids, counts = np.unique(raw_tids, return_counts=True)
+        # Vectorized block score upper bounds across all blocks.
+        block_score_ubs = np.sum(
+            counts[:, np.newaxis].astype(np.float64) * bmi._block_maxes[token_ids],
+            axis=0,
+        )
+        block_order = np.argsort(-block_score_ubs, kind="stable")
+
+        indptr = self._bm25.scores["indptr"]
+        indices = self._bm25.scores["indices"]
+        data = self._bm25.scores["data"]
+
+        # Precompute posting slices once per query term.
+        term_docs = [indices[int(indptr[t]) : int(indptr[t + 1])] for t in token_ids]
+        term_vals = [data[int(indptr[t]) : int(indptr[t + 1])] for t in token_ids]
+
+        top_docs = np.empty(0, dtype=np.int64)
+        top_scores = np.empty(0, dtype=np.float64)
+        threshold_rank = -math.inf
+        blocks_evaluated = 0
+
+        for block_id_np in block_order:
+            block_id = int(block_id_np)
+            ub_score = float(block_score_ubs[block_id])
+            if ub_score <= 0.0:
+                break
+            ub_rank = float(cal.upper_bound_ranking_score(ub_score))
+            if top_scores.size >= depth and ub_rank < threshold_rank:
+                # Blocks are visited in descending upper-bound order:
+                # every remaining block is strictly below the top-k threshold.
+                break
+
+            blocks_evaluated += 1
+            b_start = block_id * block_size
+            b_end = min(b_start + block_size, self.num_docs)
+            block_scores = np.zeros(b_end - b_start, dtype=np.float64)
+            any_hit = False
+            for docs_arr, vals_arr, mult in zip(term_docs, term_vals, counts, strict=True):
+                lo = int(np.searchsorted(docs_arr, b_start, side="left"))
+                hi = int(np.searchsorted(docs_arr, b_end, side="left"))
+                if hi <= lo:
+                    continue
+                any_hit = True
+                block_scores[docs_arr[lo:hi] - b_start] += float(mult) * vals_arr[lo:hi]
+
+            if not any_hit:
+                continue
+
+            nz = np.flatnonzero(block_scores > 0.0)
+            if nz.size == 0:
+                continue
+            b_docs = nz + b_start
+            b_scores = block_scores[nz]
+            cand_docs = np.concatenate([top_docs, b_docs])
+            cand_scores = np.concatenate([top_scores, b_scores])
+            # Stable descending sort by score, tie-breaking by ascending doc_id.
+            order = np.lexsort((cand_docs, -cand_scores))[:depth]
+            top_docs = cand_docs[order]
+            top_scores = cand_scores[order]
+            if top_scores.size >= depth:
+                threshold_rank = float(cal.ranking_score(float(top_scores[-1])))
+
+        # Pad with lowest-ID non-matching docs if fewer than k docs matched.
+        if top_docs.size < depth:
+            need = depth - top_docs.size
+            matched_set = set(top_docs.tolist())
+            pad_docs = [d for d in range(self.num_docs) if d not in matched_set][:need]
+            top_docs = np.concatenate([top_docs, np.array(pad_docs, dtype=np.int64)])
+            top_scores = np.concatenate([top_scores, np.zeros(len(pad_docs), dtype=np.float64)])
+
+        if intercept_method == "tail_sample":
+            m_tail = self._tail_sample_size if tail_sample_size is None else int(tail_sample_size)
+            n_rest = self.num_docs - top_docs.size
+            if n_rest > 0:
+                rng = np.random.default_rng(seed)
+                top_set = set(top_docs.tolist())
+                if n_rest <= m_tail:
+                    sample_ids = np.array(
+                        [d for d in range(self.num_docs) if d not in top_set],
+                        dtype=np.int64,
+                    )
+                else:
+                    # Rejection sample unique IDs outside top_docs in O(m_tail).
+                    chosen: set[int] = set()
+                    while len(chosen) < m_tail:
+                        batch = rng.integers(0, self.num_docs, size=(m_tail - len(chosen)) * 2)
+                        for cand in batch.tolist():
+                            if cand not in top_set:
+                                chosen.add(cand)
+                                if len(chosen) == m_tail:
+                                    break
+                    sample_ids = np.sort(np.fromiter(chosen, dtype=np.int64, count=len(chosen)))
+                tail_scores = self._score_subset_from_postings(token_ids, counts, sample_ids)
+            else:
+                tail_scores = np.empty(0, dtype=np.float64)
+            count = (
+                self._expected_relevant if expected_relevant is None else float(expected_relevant)
+            )
+            slope_k = self._kappa if kappa is None else float(kappa)
+            cap = self._ceiling if ceiling is None else float(ceiling)
+            cal = calibrate_query_from_tail_sample(
+                top_scores,
+                tail_scores,
+                population_size=self.num_docs,
+                kappa=slope_k,
+                expected_relevant=count,
+                ceiling=cap,
+                fallback_scale=cal.scale,
+            )
+
+        out_vals = (
+            np.asarray(cal.log_odds(top_scores), dtype=np.float64)
+            if return_log_odds
+            else np.asarray(cal.probability(top_scores), dtype=np.float64)
+        )
+        blocks_skipped = bmi.n_blocks - blocks_evaluated
+        return top_docs, out_vals, {
+            "blocks_total": bmi.n_blocks,
+            "blocks_evaluated": blocks_evaluated,
+            "blocks_skipped": blocks_skipped,
+            "skip_rate": blocks_skipped / float(bmi.n_blocks) if bmi.n_blocks else 0.0,
+            "calibration": cal,
+        }
 
     def _calibration_from_scores(
         self,
@@ -687,6 +1029,9 @@ class BayesianBM25Scorer:
         expected_relevant: float | None = None,
         kappa: float | None = None,
         ceiling: float | None = None,
+        intercept_method: str | None = None,
+        tail_sample_size: int | None = None,
+        seed: int = 42,
     ) -> QueryCalibration:
         """Calibrate one query from its full score vector."""
         if self._transform is None:
@@ -696,6 +1041,7 @@ class BayesianBM25Scorer:
         count = self._expected_relevant if expected_relevant is None else expected_relevant
         slope = self._kappa if kappa is None else kappa
         cap = self._ceiling if ceiling is None else ceiling
+        method = self._intercept_method if intercept_method is None else intercept_method
         context = replace(
             self._calibration_context,
             count_source=(
@@ -711,13 +1057,9 @@ class BayesianBM25Scorer:
                 f"expected_relevant ({count}) must be smaller "
                 f"than the corpus size times ceiling ({cap * n_docs:g})"
             )
-        # The corpus-level scale stands in when a query's matching scores
-        # have no dispersion (fewer than two matches, or all equal).
         corpus_scale = 1.0 / self._transform.alpha
         matched = scores[scores > 0]
         if matched.size == 0:
-            # No document matches: every document carries score zero, so
-            # every posterior equals the prevalence.
             return calibrate_query(
                 np.zeros(1, dtype=np.float64),
                 kappa=slope,
@@ -727,6 +1069,27 @@ class BayesianBM25Scorer:
                 scale=corpus_scale,
                 context=context,
             )
+        if method == "tail_sample":
+            m_tail = self._tail_sample_size if tail_sample_size is None else int(tail_sample_size)
+            k_top = min(m_tail, n_docs)
+            if k_top < n_docs:
+                part = np.argpartition(scores, n_docs - k_top)
+                top_scores = scores[part[n_docs - k_top :]]
+                rest_scores = scores[part[: n_docs - k_top]]
+                rng = np.random.default_rng(seed)
+                sample_sz = min(m_tail, rest_scores.size)
+                tail_sample = rng.choice(rest_scores, size=sample_sz, replace=False)
+                return calibrate_query_from_tail_sample(
+                    top_scores,
+                    tail_sample,
+                    population_size=n_docs,
+                    kappa=slope,
+                    expected_relevant=count,
+                    ceiling=cap,
+                    fallback_scale=corpus_scale,
+                    context=replace(context, reference_population="corpus_tail_sample"),
+                )
+        intercept_arg = "dilute" if method == "dilute" else "exact"
         return calibrate_query(
             matched,
             kappa=slope,
@@ -734,6 +1097,7 @@ class BayesianBM25Scorer:
             ceiling=cap,
             population_size=n_docs,
             fallback_scale=corpus_scale,
+            intercept=intercept_arg,
             context=context,
         )
 
@@ -768,12 +1132,22 @@ class BayesianBM25Scorer:
 
         bm25_scores = self._raw_scores(query_tokens)
         if self._calibration == "query":
-            return np.asarray(
-                self._calibration_from_scores(
-                    bm25_scores, expected_relevant=expected_relevant, kappa=kappa, ceiling=ceiling,
-                ).log_odds(bm25_scores),
-                dtype=np.float64,
+            model = (
+                self.factorized_calibration(
+                    query_tokens,
+                    expected_relevant=expected_relevant,
+                    kappa=kappa,
+                    ceiling=ceiling,
+                )
+                if self._intercept_method == "factorized"
+                else self._calibration_from_scores(
+                    bm25_scores,
+                    expected_relevant=expected_relevant,
+                    kappa=kappa,
+                    ceiling=ceiling,
+                )
             )
+            return np.asarray(model.log_odds(bm25_scores), dtype=np.float64)
         if any(value is not None for value in (expected_relevant, kappa, ceiling)):
             raise ValueError("query parameter overrides require calibration='query'")
 
@@ -806,8 +1180,20 @@ class BayesianBM25Scorer:
                 query_tokens, expected_relevant=expected_relevant, kappa=kappa, ceiling=ceiling,
             )
         scores = self._raw_scores(query_tokens)
-        model = self._calibration_from_scores(
-            scores, expected_relevant=expected_relevant, kappa=kappa, ceiling=ceiling,
+        model = (
+            self.factorized_calibration(
+                query_tokens,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
+            if self._intercept_method == "factorized"
+            else self._calibration_from_scores(
+                scores,
+                expected_relevant=expected_relevant,
+                kappa=kappa,
+                ceiling=ceiling,
+            )
         )
         return np.asarray(model.ranking_score(scores), dtype=np.float64)
 
