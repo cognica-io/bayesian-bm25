@@ -8,14 +8,15 @@
 
 Demonstrates the end-to-end "From Scores to Evidence" workflow:
 1. Calibrate lexical BM25 scores (retaining non-match evidence at s=0),
-   dense cosine similarities in tail units (Section 4.8), and a Platt-
-   calibrated neural reranker (Section 3.8);
-2. Fuse all three signals with correlation-aware scaling (Theorem 5.8,
-   Corollary 5.14) via ``HybridEvidencePipeline``;
+   dense cosine similarities in tail units (Section 3.5), and a Platt-
+   calibrated neural reranker (Section 2.4);
+2. Fuse all three signals with correlation-aware scaling (Theorem 4.2,
+   Section 4.3) via ``HybridEvidencePipeline``;
 3. Estimate the relevance ceiling from 30 judged sure documents
-   (Remark 3.27) without changing the document ranking;
+   (Remark 2.15, Section 5.4) without changing the document ranking;
 4. Gate predictions by application-supplied query answerability
-   (Section 8) so unanswerable queries cleanly receive zero relevance mass.
+   (Remark 2.7, Section 6.2) so unanswerable queries cleanly receive zero
+   relevance mass.
 
 Run from the repository root: python -m examples.multi_signal_hybrid
 """
@@ -83,7 +84,7 @@ def main() -> None:
         all_probs.append(res.probabilities)
         all_labels.append(y)
 
-    # 3. Estimate the relevance ceiling from 30 judged sure documents (Remark 3.27).
+    # 3. Estimate the relevance ceiling from 30 judged sure documents (Remark 2.15).
     flat_p = np.concatenate(all_probs)
     flat_y = np.concatenate(all_labels)
     strata = select_judgment_strata(flat_p, per_stratum=30, seed=42)
@@ -134,7 +135,7 @@ def main() -> None:
         extra_source_priors={"reranker": reranker_prior},
     )
 
-    # Verify rank invariance (Proposition 3.25) and count conservation (Corollary 3.24).
+    # Verify rank invariance (Proposition 2.13) and count conservation (Corollary 2.12).
     assert np.array_equal(
         np.argsort(-base_res.ranking_scores, kind="stable")[:10],
         np.argsort(-capped_res.ranking_scores, kind="stable")[:10],

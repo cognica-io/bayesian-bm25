@@ -85,7 +85,7 @@ The default identity is exact `(title, body)` for documents and exact query text
 
 The paper grids contain twelve ceilings and thirteen slopes. The count is the training-query mean. Thirty sure judgments select a ceiling; ninety stratified judgments select ceiling and slope, with ten draws. The sure-document estimate is exactly the observed relevant fraction; it has no pseudocount, prior, shrinkage, or projection onto the grid. Draws never repeat a query-document pair. If a stratum has fewer than thirty observations, all available observations are used and the actual budget is recorded. A channel with no sure observations cannot provide an estimate. A zero empirical ceiling cannot satisfy a positive supplied count. These cases are recorded as unavailable rather than replaced by another calibration rule; tables display `--`.
 
-Collection transfer minimizes mean relative log-loss regret over the source collections and never uses target labels to select constants. Training and held-out predictions within a CV fold use the same mean count from that fold's training queries. The tail depth is 100; the quarter-corpus sample uses seed 7. Restricting a corpus keeps each document's original evidence and original score units, as required by Proposition 3.25.
+Collection transfer minimizes mean relative log-loss regret over the source collections and never uses target labels to select constants. Training and held-out predictions within a CV fold use the same mean count from that fold's training queries. The tail depth is 100; the quarter-corpus sample uses seed 7. Restricting a corpus keeps each document's original evidence and original score units, as required by Proposition 2.13(ii).
 
 Grid fits accelerate repeated full-population solves with positive discrete Gaussian quadrature. An analytic logistic remainder bound and measured moment residuals bound each count calculation; insufficient precision falls back to literal full-array solving. Selected models are evaluated with the ordinary full-array solver. This uses every document, without substituting a sampled or truncated count population.
 
@@ -101,6 +101,7 @@ python -m benchmarks.ceiling_slope -d <beir> --workers 5 -o <results>/ceiling_sl
 python -m benchmarks.ceiling_slope -d <beir> --workers 5 --model all-mpnet-base-v2 -o <results>/ceiling_slope_mpnet.json
 python -m benchmarks.protocol_diagnosis -d <beir> -o <results>/protocol_diagnosis.json
 python -m benchmarks.paper_tables --results <results> --out <results>/tables
+python -m benchmarks.paper_tables --compact --results <results> --out <results>/tables_compact
 python -m benchmarks.gap_duplicates
 ```
 
@@ -112,17 +113,17 @@ The core `bayesian_bm25` package implements the full constructive pipeline in pu
 
 | Paper section | Module | Primary APIs |
 | --- | --- | --- |
-| Sec. 3.1-3.2, 3.6-3.7 | `query_calibration.py`, `count_calibration.py`, `consistency.py` | `calibrate_query`, `calibrate_count`, `solve_offset`, `QueryCalibration`, `CountCalibration` |
-| Sec. 3.3-3.4 (sub-linear lexical calibration & BMW) | `term_statistics.py`, `query_calibration.py`, `block_max_index.py`, `scorer.py` | `TermIndexStatistics`, `calibrate_query_from_tail_sample`, `BlockMaxIndex.build_sparse`, `BayesianBM25Scorer.retrieve_pruned` |
-| Sec. 3.9, Prop. 3.22, Rem. 3.27, Sec. 6.8 | `judgment_calibration.py`, `logistic_population.py` | `select_judgment_strata`, `estimate_ceiling_from_judgments`, `fit_ceiling_and_slope`, `fit_standardized_slopes`, `LogisticPopulation` |
-| Sec. 4.1-4.7 (vector densities & ANN index stats) | `vector_probability.py`, `tail_scale.py`, `index_statistics.py` | `VectorProbabilityTransform`, `tail_scale`, `ivf_query_background_moments`, `hnsw_trajectory_density_sample`, `hnsw_edge_background_moments`, `hnsw_local_density_prior` |
-| Sec. 5.1-5.4 (evidence addition, pooling, correlation) | `evidence_fusion.py`, `fusion.py`, `hybrid_pipeline.py`, `multi_field.py` | `posterior_to_evidence`, `fuse_evidence`, `gaussian_evidence_weights`, `confidence_exponent`, `HybridEvidencePipeline`, `MultiFieldScorer(alpha="correlation")` |
-| Sec. 6.10 #1, #8 & Sec. 8 (query priors & text identity) | `query_prior.py`, `text_identity.py` | `QueryPrior`, `QueryPriorProvider`, `apply_answerability_gate`, `deduplicate_corpus`, `merge_alias_judgments`, `exclude_query_copies`, `find_near_duplicates` |
-| Sec. 6.1-6.9 (diagnostics & debugging) | `metrics.py`, `calibration_accumulator.py`, `debug.py` | `calibration_report_from_log_odds`, `CalibrationAccumulator`, `FusionDebugger.trace_evidence_document` |
+| Sec. 2.1-2.5, Rem. 2.6 (count, ceiling & implicit sensitivity) | `query_calibration.py`, `count_calibration.py`, `consistency.py` | `calibrate_query`, `calibrate_count`, `solve_offset`, `occupation_variance`, `offset_sensitivity`, `QueryCalibration`, `CountCalibration` |
+| Sec. 2.3 & Thm. 2.10 (sub-linear lexical calibration & BMW) | `term_statistics.py`, `query_calibration.py`, `block_max_index.py`, `scorer.py` | `TermIndexStatistics`, `calibrate_query_from_tail_sample`, `BlockMaxIndex.build_sparse`, `BayesianBM25Scorer.retrieve_pruned` |
+| Sec. 2.4-2.5, Rem. 2.15, Sec. 5.4 (judgment calibration) | `judgment_calibration.py`, `logistic_population.py` | `select_judgment_strata`, `estimate_ceiling_from_judgments`, `fit_ceiling_and_slope`, `fit_standardized_slopes`, `LogisticPopulation` |
+| Sec. 3.1-3.5, Prop. 3.4 (vector densities, IVF/HNSW & tail units) | `vector_probability.py`, `tail_scale.py`, `index_statistics.py` | `VectorProbabilityTransform`, `tail_scale`, `ivf_query_background_moments`, `hnsw_trajectory_density_sample`, `hnsw_edge_background_moments`, `hnsw_local_density_prior` |
+| Sec. 4.1-4.3, Thms. 4.2-4.3, Rem. 2.15 (fusion & eliteness ceilings) | `evidence_fusion.py`, `fusion.py`, `hybrid_pipeline.py`, `multi_field.py` | `posterior_to_evidence`, `fuse_evidence`, `gaussian_evidence_weights`, `confidence_exponent`, `HybridEvidencePipeline`, `MultiFieldScorer(alpha="correlation")` |
+| Rem. 2.7, Prop. 2.13(ii), Sec. 5.1, Sec. 6.2 (query priors & identity) | `query_prior.py`, `text_identity.py` | `QueryPrior`, `QueryPriorProvider`, `PrevalenceQueryPriorProvider`, `apply_answerability_gate`, `deduplicate_corpus`, `merge_alias_judgments`, `exclude_query_copies`, `find_near_duplicates` |
+| Sec. 5.1-5.4 (diagnostics & debugging) | `metrics.py`, `calibration_accumulator.py`, `debug.py` | `calibration_report_from_log_odds`, `CalibrationAccumulator`, `FusionDebugger.trace_evidence_document` |
 
 ## Additional experiments
 
-`benchmarks/additional/` contains experiments beyond the manuscript: equal-budget logistic and tuned convex baselines, jointly fitted slopes in tail units, alternative rank-tie handling, query processing cost, pruned BMW/IVF serving latency, and frozen-protocol out-of-domain holdout evaluation. The paper runners do not import or execute these experiments. Their outputs belong in `<results>/additional/`, separately from Tables 1 to 23 and the paper's measured quantities.
+`benchmarks/additional/` contains experiments beyond the manuscript: equal-budget logistic and tuned convex baselines, jointly fitted slopes in tail units, alternative rank-tie handling, query processing cost, pruned BMW/IVF serving latency, and frozen-protocol out-of-domain holdout evaluation. The paper runners do not import or execute these experiments. Their outputs belong in `<results>/additional/`, separately from the paper's measured tables (Tables 1-6 and Appendix A.1-A.4; `--compact` renders the condensed tables while the default renders the full 23-table archive).
 
 The equal-budget runner regenerates and verifies the exact saved query-document judgments before fitting its alternatives. Its convex weight and monotone logistic map use those same labels. These are additional comparisons, not corrections applied to the paper model.
 

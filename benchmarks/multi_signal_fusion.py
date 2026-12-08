@@ -4,17 +4,18 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Multi-signal (3+) correlation-aware fusion and answerability benchmark.
+"""Multi-signal (3+) correlation-aware fusion, eliteness ceilings, and answerability benchmark.
 
-Evaluates Corollary 5.14, Theorem 5.8 (including unequal/correlated signals
-where ``r > tau_2 / tau_1`` yields a negative optimal noise-cancelling
-weight), Section 3.9 ceiling calibration, and Section 8 answerability gating
-across four signals:
+Evaluates Theorem 4.2 (including unequal/correlated signals where
+``r > tau_2 / tau_1`` yields a negative optimal noise-cancelling weight),
+Theorem 4.3, Remark 2.15 (pre-fusion eliteness vs. post-fusion judgment
+ceilings), and Remark 2.7 / Section 6.2 (mass-sharing top-1 inversion on
+unanswerable queries and answerability gating) across four signals:
 
 1. Lexical BM25 (zero-inflated, non-match evidence retained)
-2. Dense similarity (tail units, Section 4.8)
-3. Neural reranker (Platt-calibrated log-odds, Section 3.8)
-4. Correlated weak/noisy auxiliary signal (testing Theorem 5.8 subtraction)
+2. Dense similarity (tail units, Section 3.5)
+3. Neural reranker (Platt-calibrated log-odds)
+4. Correlated weak/noisy auxiliary signal (testing Theorem 4.2 subtraction)
 
 Usage:
     python -m benchmarks.multi_signal_fusion
@@ -47,6 +48,22 @@ def _ndcg_at_10(scores: np.ndarray, labels: np.ndarray) -> float:
     return dcg / idcg if idcg > 0.0 else 0.0
 
 
+def _binary_auroc(scores: list[float], labels: list[int]) -> float | None:
+    """Exact AUROC for separating answerable (1) from unanswerable (0) queries."""
+    pos = [s for s, y in zip(scores, labels, strict=True) if y == 1]
+    neg = [s for s, y in zip(scores, labels, strict=True) if y == 0]
+    if not pos or not neg:
+        return None
+    wins = 0.0
+    for p in pos:
+        for n in neg:
+            if p > n:
+                wins += 1.0
+            elif p == n:
+                wins += 0.5
+    return wins / float(len(pos) * len(neg))
+
+
 def run_multi_signal_benchmark(
     *,
     n_queries: int = 50,
@@ -75,17 +92,19 @@ def run_multi_signal_benchmark(
             expected_relevant=2.0, fusion="pooled", alpha="correlation",
             post_fusion_consistency=True,
         ),
-        "gaussian_theorem_5_8": HybridEvidencePipeline(
+        "gaussian_theorem_4_2": HybridEvidencePipeline(
             expected_relevant=2.0, fusion="gaussian", post_fusion_consistency=True,
         ),
         "gaussian_with_ceiling_and_gate": HybridEvidencePipeline(
             expected_relevant=2.0,
             ceiling=0.7,
+            lexical_ceiling=0.85,
+            dense_ceiling=0.85,
             fusion="gaussian",
             post_fusion_consistency=True,
             prior_provider=ConstantQueryPriorProvider(
-                QueryPrior(
-                    expected_relevant=2.0,
+                QueryPrior.from_count(
+                    2.0,
                     answerable_probability=1.0 - unanswerable_fraction,
                     ceiling=0.7,
                 )
@@ -102,10 +121,13 @@ def run_multi_signal_benchmark(
     accs = {name: CalibrationAccumulator(context=ctx) for name in pipelines}
     ndcgs: dict[str, list[float]] = {name: [] for name in pipelines}
     avg_effective_signals: dict[str, list[float]] = {name: [] for name in pipelines}
+    max_probs: dict[str, list[float]] = {name: [] for name in pipelines}
+    answerable_flags: list[int] = []
     saw_negative_gaussian_weight = False
 
     for qi in range(n_queries):
         answerable = rng.random() >= unanswerable_fraction
+        answerable_flags.append(1 if answerable else 0)
         # Latent relevance + shared confounding noise across signals.
         shared_noise = rng.normal(0.0, 0.8, size=n_docs)
         y = np.zeros(n_docs, dtype=np.float64)
@@ -138,8 +160,9 @@ def run_multi_signal_benchmark(
             if answerable:
                 ndcgs[name].append(_ndcg_at_10(res.ranking_scores, y))
             avg_effective_signals[name].append(res.effective_signals)
+            max_probs[name].append(float(np.max(res.probabilities)))
             if (
-                name == "gaussian_theorem_5_8"
+                name == "gaussian_theorem_4_2"
                 and res.fusion_coefficients is not None
                 and np.any(res.fusion_coefficients < 0.0)
             ):
@@ -148,12 +171,17 @@ def run_multi_signal_benchmark(
     rows = {}
     for name in pipelines:
         s = accs[name].summary()
+        ans_max = [p for p, f in zip(max_probs[name], answerable_flags, strict=True) if f == 1]
+        unans_max = [p for p, f in zip(max_probs[name], answerable_flags, strict=True) if f == 0]
         rows[name] = {
             "ndcg@10_answerable": float(np.mean(ndcgs[name])) if ndcgs[name] else 0.0,
             "log_loss_skill": s["log_loss_skill"],
             "count_ratio": s["count_ratio"],
             "calibration_slope": s["calibration_slope"],
             "mean_effective_signals": float(np.mean(avg_effective_signals[name])),
+            "mean_max_prob_answerable": float(np.mean(ans_max)) if ans_max else 0.0,
+            "mean_max_prob_unanswerable": float(np.mean(unans_max)) if unans_max else 0.0,
+            "top1_answerability_auroc": _binary_auroc(max_probs[name], answerable_flags),
         }
     return {
         "n_queries": n_queries,
@@ -170,12 +198,17 @@ def main() -> None:
     args = parser.parse_args()
     result = run_multi_signal_benchmark()
     print(f"Negative Gaussian weight observed: {result['negative_gaussian_weight_observed']}")
-    print(f"{'Method':<32} {'NDCG@10':>8} {'Skill':>8} {'CntRat':>8} {'Slope':>8} {'n_eff':>7}")
+    print(
+        f"{'Method':<32} {'NDCG@10':>8} {'Skill':>8} {'CntRat':>8} "
+        f"{'Slope':>8} {'n_eff':>6} {'AUROC':>6}"
+    )
     for name, row in result["methods"].items():
+        auroc = row["top1_answerability_auroc"]
+        auroc_s = f"{auroc:6.3f}" if auroc is not None else "    --"
         print(
             f"{name:<32} {row['ndcg@10_answerable']:8.4f} {row['log_loss_skill']:+8.3f}"
             f" {row['count_ratio']:8.3f} {row['calibration_slope']:8.3f}"
-            f" {row['mean_effective_signals']:7.2f}"
+            f" {row['mean_effective_signals']:6.2f} {auroc_s}"
         )
     if args.output:
         Path(args.output).write_text(json.dumps(result, indent=2), encoding="ascii")

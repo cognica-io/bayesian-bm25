@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Mean-excess score units for the retrieved tail (Section 4.8)."""
+"""Mean-excess score units for the retrieved tail (Section 3.5)."""
 
 from __future__ import annotations
 
@@ -24,8 +24,11 @@ def tail_scale(scores: np.ndarray, k: int | None = None) -> float:
 
     For ``s' = a*s + b`` with positive ``a``, the scale changes by ``a``.
     A slope ``theta / tail_scale(scores)`` is therefore scale equivariant.
-    ``theta=1`` is a tail-shape convention, not an estimate of relevance.
-    The retrieved scores determine this scale only; a corpus count still
+    Under an exponential upper tail, ``theta = 1`` marks the critical
+    Zipf-like boundary where odds scale as ``rank ** (-theta)`` and
+    log-odds scale as ``log(N / rank)`` (Section 3.5); it remains a shape
+    convention (Proposition 2.9), not an estimate of relevance. The
+    retrieved scores determine this scale only; a corpus count still
     needs a corpus population or a representative weighted sample.
     """
     if k is not None:

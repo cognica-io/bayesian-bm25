@@ -1444,6 +1444,144 @@ def build_scores_to_evidence_tables(
     return tables
 
 
+COMPACT_TABLE1_MINILM_ROWS = [
+    ("BM25", "BM25", "none"),
+    ("Dense", "Dense", "none"),
+    ("RRF", "RRF ($k = 60$)", "none"),
+    ("Convex", "Convex (min-max, $w = 0.5$)", "none"),
+    ("Bayesian-Balanced", "Range-normalized heuristic (`Bayesian-Balanced`)", "none"),
+    ("Additive-Corpus-DensityRatio", "(4.5), corpus-level lex + Gauss DR", "none"),
+    ("Additive-Query-DensityRatio", "(4.5), per-query lex + Gauss DR", "none"),
+    (
+        "Additive-Query-GaussianQuadratic",
+        "(4.5), per-query lex + $\\tfrac12 z^2$ alone (Remark 3.2)",
+        "none",
+    ),
+    ("Additive-Query-DensityRatio-Marginal", "(4.5), per-query lex + marginal KDE DR", "none"),
+    (
+        "Additive-Query",
+        "(4.5), per-query lex + log-linear vec ($\\kappa_{\\text{vec}}=1$, bulk $\\sigma_q$)",
+        "none",
+    ),
+    ("Additive-Query-Tail", "(4.5), per-query lex + log-linear vec (tail $1/m_q$)", "none"),
+    ("Additive-Query-Fit", "(4.5), log-linear vec, both slopes fitted", "5-fold CV"),
+]
+
+COMPACT_TABLE1_MPNET_ROWS = [
+    ("Dense", "Dense", "none"),
+    ("RRF", "RRF ($k = 60$)", "none"),
+    ("Convex", "Convex (min-max, $w = 0.5$)", "none"),
+    ("Balanced", "Range-normalized heuristic (`Bayesian-Balanced`)", "none"),
+    ("Additive-Query-DensityRatio", "(4.5), per-query lex + Gauss DR", "none"),
+    ("Additive-Query-DensityRatio-Marginal", "(4.5), per-query lex + marginal KDE DR", "none"),
+    (
+        "Additive-Query",
+        "(4.5), per-query lex + log-linear vec ($\\kappa_{\\text{vec}}=1$, bulk $\\sigma_q$)",
+        "none",
+    ),
+    ("Additive-Query-Tail", "(4.5), per-query lex + log-linear vec (tail $1/m_q$)", "none"),
+    ("Additive-Query-Fit", "(4.5), log-linear vec, both slopes fitted", "5-fold CV"),
+]
+
+COMPACT_TABLE3_VECTOR_ROWS = [
+    ("Vec-Platt-Raw", "Platt scaling", "5-fold CV"),
+    ("Vec-DensityRatio", "Density ratio (3.1), Gaussian bg", "none"),
+    ("Vec-DensityRatio-Marginal", "Density ratio (3.1), marginal KDE bg", "none"),
+    ("Vec-DensityRatio-Exact", "Exact marginal form, marginal KDE bg", "none"),
+    ("Vec-Query-R1", "Log-linear ($\\kappa_{\\text{vec}}=1$, bulk $\\sigma_q$), $R_q=1$", "none"),
+    ("Vec-Tail-R1", "Log-linear (tail $1/m_q$), $R_q=1$", "none"),
+]
+
+COMPACT_TABLE4_FUSED_ROWS = [
+    ("Unified-Query", "Additive DR (Gauss bg), per-query ($R_q=1$)", "none"),
+    (
+        "Unified-Query-Marginal-Pooled-Consistent",
+        "DR (marginal bg), pooled $\\rho=\\tfrac12$, + PFC ($R_q=1$)",
+        "none",
+    ),
+    ("Fused-Query-Additive-rho1", "Log-linear (bulk), summed ($\\rho=1$, $R_q=1$)", "none"),
+    (
+        "Fused-Query-Consistent-rho0.5",
+        "Log-linear (bulk), pooled $\\rho=\\tfrac12$ + PFC ($R_q=1$)",
+        "none",
+    ),
+    (
+        "Fused-Query-Consistent-Rmean",
+        "Log-linear (bulk), $\\rho=\\tfrac12$ + PFC, train mean",
+        "count (CV)",
+    ),
+    (
+        "Fused-Tail-Consistent-Rmean",
+        "Log-linear (tail $1/m_q$), $\\rho=\\tfrac12$ + PFC, train mean",
+        "count (CV)",
+    ),
+    ("Fused-Fit-Rmean", "Log-linear (bulk), slopes & count fitted", "5-fold CV"),
+]
+
+
+def build_compact_tables(
+    results: dict,
+    per_query: PerQuery,
+    hybrid: PerQuery,
+    ivf: PerQuery,
+    ivf_residuals: PerQuery,
+    protocol: dict,
+    second_per_query: PerQuery,
+    ceiling: dict,
+) -> dict[str, str]:
+    """Render the condensed 6 main + 4 appendix tables of Section 5 & Appendix A."""
+    results = with_derived_diagnostics(results)
+    datasets = _datasets(results)
+    merged: PerQuery = {d: {**hybrid[d], **per_query[d]} for d in datasets}
+    t1_mini_lf = [r[0] for r in COMPACT_TABLE1_MINILM_ROWS if r[2] == "none"]
+    t1_mpnet_lf = [r[0] for r in COMPACT_TABLE1_MPNET_ROWS if r[2] == "none"]
+    t1_mini = ranking_table(
+        merged,
+        COMPACT_TABLE1_MINILM_ROWS,
+        "NDCG@10",
+        bold_among=t1_mini_lf,
+        leading=("Configuration", "Labels"),
+    )
+    t1_mpnet = ranking_table(
+        second_per_query,
+        COMPACT_TABLE1_MPNET_ROWS,
+        "NDCG@10",
+        bold_among=t1_mpnet_lf,
+        leading=("Configuration", "Labels"),
+    )
+
+    tables: dict[str, str] = {}
+    tables["table1"] = (
+        "### Encoder: `all-MiniLM-L6-v2`\n\n"
+        + t1_mini
+        + "\n\n### Encoder: `all-mpnet-base-v2`\n\n"
+        + t1_mpnet
+    )
+    tables["table2"] = calibration_table(results, "lexical", LEXICAL_ROWS, "all", SKILL_COUNT_SLOPE)
+    tables["table3"] = calibration_table(
+        results, "vector", COMPACT_TABLE3_VECTOR_ROWS, "retrieved", SKILL_COUNT_SLOPE,
+    )
+    tables["table4"] = calibration_table(
+        results, "fused", COMPACT_TABLE4_FUSED_ROWS, "pool", SKILL_COUNT_SLOPE,
+    )
+    tables["table5"] = threshold_table(results)
+    tables["table6"] = ceiling_table(ceiling, "top10")
+    tables["tableA1"] = ranking_table(merged, ABLATION_ROWS, "NDCG@10", bold_among=[])
+    tables["tableA2"] = probability_cost_table(protocol)
+    tables["tableA3"] = backend_table(
+        WEIGHT_ROWS,
+        [("exact", hybrid), ("IVF (Prop. 3.4)", ivf), ("IVF (residual bg)", ivf_residuals)],
+        "Weight source",
+    )
+    tables["tableA4"] = (
+        "### Random quarter of corpus\n\n"
+        + quarter_table(ceiling)
+        + "\n\n### Full corpus, supplied count = 4x training mean\n\n"
+        + count_sensitivity_table(ceiling)
+    )
+    return tables
+
+
 def _load_json(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         return json.load(f)
@@ -1462,6 +1600,11 @@ def main() -> None:
     parser.add_argument("--resamples", type=int, default=10000, help="Bootstrap resamples")
     parser.add_argument(
         "--legacy", action="store_true", help="Render the older id-identity archive"
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Render the condensed Section 5 (Table 1-6) and Appendix A (A.1-A.4) tables",
     )
     parser.add_argument(
         "--permutations",
@@ -1516,22 +1659,34 @@ def main() -> None:
             for name, diagnostics in payload["diagnostics"].items():
                 if diagnostics["dataset_fingerprint"] != results[name]["dataset_fingerprint"]:
                     raise ValueError(f"{filename}, {name}: reference populations differ")
-        tables = build_scores_to_evidence_tables(
-            results,
-            per_query,
-            load_hybrid(path("hybrid_beir.json")),
-            load_hybrid(path("hybrid_beir_ivf.json")),
-            load_hybrid(path("hybrid_beir_ivf_residuals.json")),
-            load_hybrid_diagnostics(path("hybrid_beir_ivf.json")),
-            _load_json(path("protocol_diagnosis.json")),
-            second_results,
-            second_per_query,
-            ceilings[0],
-            ceilings[1],
-            hybrid_diagnostics=load_hybrid_diagnostics(path("hybrid_beir.json")),
-            n_resamples=args.resamples,
-            n_permutations=args.permutations,
-        )
+        if args.compact:
+            tables = build_compact_tables(
+                results,
+                per_query,
+                load_hybrid(path("hybrid_beir.json")),
+                load_hybrid(path("hybrid_beir_ivf.json")),
+                load_hybrid(path("hybrid_beir_ivf_residuals.json")),
+                _load_json(path("protocol_diagnosis.json")),
+                second_per_query,
+                ceilings[0],
+            )
+        else:
+            tables = build_scores_to_evidence_tables(
+                results,
+                per_query,
+                load_hybrid(path("hybrid_beir.json")),
+                load_hybrid(path("hybrid_beir_ivf.json")),
+                load_hybrid(path("hybrid_beir_ivf_residuals.json")),
+                load_hybrid_diagnostics(path("hybrid_beir_ivf.json")),
+                _load_json(path("protocol_diagnosis.json")),
+                second_results,
+                second_per_query,
+                ceilings[0],
+                ceilings[1],
+                hybrid_diagnostics=load_hybrid_diagnostics(path("hybrid_beir.json")),
+                n_resamples=args.resamples,
+                n_permutations=args.permutations,
+            )
 
     os.makedirs(args.out, exist_ok=True)
     for name, text in tables.items():

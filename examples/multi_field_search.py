@@ -10,9 +10,9 @@ Uses ``MultiFieldScorer(calibration="query")`` so that:
 
 * Every field produces prior-free evidence for all documents (including
   non-matching fields at score zero, avoiding the missing-signal offset
-  bias of Remark 3.10 and Section 5.6);
+  bias of Section 2.3 and Section 4.3);
 * Field correlation is accounted for via ``alpha="correlation"``
-  (Theorem 5.8);
+  (Theorem 4.2);
 * One final corpus count constraint and relevance ceiling are solved after
   pooling across fields.
 

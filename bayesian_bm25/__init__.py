@@ -10,7 +10,13 @@ from importlib.metadata import version as _metadata_version
 
 from bayesian_bm25.calibration_accumulator import CalibrationAccumulator
 from bayesian_bm25.calibration_context import CalibrationContext
-from bayesian_bm25.consistency import dilute_offset, expected_count, solve_offset
+from bayesian_bm25.consistency import (
+    dilute_offset,
+    expected_count,
+    occupation_variance,
+    offset_sensitivity,
+    solve_offset,
+)
 from bayesian_bm25.count_calibration import CountCalibration, calibrate_count
 from bayesian_bm25.evidence_fusion import evidence_upper_bound, fuse_evidence, posterior_to_evidence
 from bayesian_bm25.fusion import (
@@ -67,6 +73,7 @@ from bayesian_bm25.query_calibration import (
 )
 from bayesian_bm25.query_prior import (
     ConstantQueryPriorProvider,
+    PrevalenceQueryPriorProvider,
     QueryPrior,
     QueryPriorProvider,
     apply_answerability_gate,
@@ -101,6 +108,7 @@ __all__ = [
     "LearnableLogOddsWeights",
     "LogisticPopulation",
     "MultiHeadAttentionLogOddsWeights",
+    "PrevalenceQueryPriorProvider",
     "QueryCalibration",
     "QueryPrior",
     "QueryPriorProvider",
@@ -143,6 +151,8 @@ __all__ = [
     "log_odds_not",
     "log_odds_or",
     "merge_alias_judgments",
+    "occupation_variance",
+    "offset_sensitivity",
     "prob_and",
     "prob_not",
     "prob_or",

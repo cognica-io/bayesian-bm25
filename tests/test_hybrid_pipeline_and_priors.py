@@ -183,8 +183,10 @@ class TestNewBenchmarksSmoke:
         assert res["unanswerable_fraction"] > 0.0
         m = res["methods"]
         assert "pooled_correlation" in m
-        assert "gaussian_theorem_5_8" in m
+        assert "gaussian_theorem_4_2" in m
         assert "gaussian_with_ceiling_and_gate" in m
         for stats in m.values():
             assert 0.0 <= stats["ndcg@10_answerable"] <= 1.0
             assert stats["mean_effective_signals"] >= 1.0
+            assert "mean_max_prob_answerable" in stats
+            assert "top1_answerability_auroc" in stats

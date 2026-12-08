@@ -702,7 +702,7 @@ class BayesianBM25Scorer:
     ) -> QueryCalibration:
         """Per-query calibration parameters for one query.
 
-        Supports all three Section 3.3 cost levels via ``intercept_method``:
+        Supports all Section 2.3 intercept routes via ``intercept_method``:
 
         - ``"exact"``: exhaustive scoring and exact count root;
         - ``"dilute"``: exhaustive scoring and dilute closed-form offset;
@@ -842,7 +842,7 @@ class BayesianBM25Scorer:
         """Exact Block-Max WAND top-k retrieval in latent ranking-score space.
 
         Uses ``BlockMaxIndex`` bounds mapped through
-        :meth:`QueryCalibration.upper_bound_ranking_score` (Theorem 3.20) to
+        :meth:`QueryCalibration.upper_bound_ranking_score` (Theorem 2.10) to
         skip entire posting blocks without evaluating their documents, while
         producing the exact BM25 top-k ordering.
 
@@ -850,7 +850,7 @@ class BayesianBM25Scorer:
         ``O(|q|)`` time before any block is touched. When
         ``intercept_method="tail_sample"``, top-k retrieval is pruned first
         and the offset is refined from the retrieved top-k plus a uniform
-        sample of unscored documents (Section 3.3 level 2) without scoring
+        sample of unscored documents (Section 2.3) without scoring
         the whole corpus.
 
         Returns

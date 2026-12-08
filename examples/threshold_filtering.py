@@ -6,7 +6,7 @@
 
 """Scenario: Cross-query probability thresholding with per-query calibration.
 
-Demonstrates Section 3.3 and Section 6.6 (Proposition 6.1) of "From Scores
+Demonstrates Section 2.3 (Remark 2.7) and Section 5.3 of "From Scores
 to Evidence":
 
 * A query-independent (corpus-level) monotone transform cannot improve

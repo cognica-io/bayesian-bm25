@@ -6,25 +6,25 @@
 
 """Per-query calibration of a scalar retrieval score.
 
-Implements Section 3 of "From Scores to Evidence":
+Implements Section 2 of "From Scores to Evidence":
 
-* the standardized slope ``alpha_q = kappa / sigma_q`` (Definition 3.12),
+* the standardized slope ``alpha_q = kappa / sigma_q`` (Section 2.4),
   which makes the evidence equivariant to the scale of each query's
-  scores (Proposition 3.11);
-* the consistent intercept (Theorem 3.7), which fixes the offset of the
+  scores (Proposition 2.8);
+* the consistent intercept (Theorem 2.4), which fixes the offset of the
   posterior log-odds by the count constraint
   ``sum_d P(R=1 | s_d) = R_q``;
-* Procedure 3.14, which combines the two.
+* the ceiling-and-slope posterior ``ceiling * sigmoid(alpha_q * s - c_q)``
+  (Definition 2.11, Corollary 2.12).
 
-The latent ranking score is ``alpha_q * s - c_q``. The posterior is
-``ceiling * sigmoid(alpha_q * s - c_q)`` (Definition 3.23). At ceiling
-one the ranking score is also the posterior log-odds; otherwise the
-posterior log-odds and evidence are bounded, nonlinear functions of it.
-The latent score preserves ranking without finite-precision saturation
-and maps a score upper bound to a safe pruning bound.
+At ceiling one the latent ranking score ``alpha_q * s - c_q`` is also the
+posterior log-odds; otherwise the posterior log-odds and evidence are
+bounded, nonlinear functions of it. The latent score preserves ranking
+without finite-precision saturation and maps a score upper bound to a safe
+pruning bound (Theorem 2.10, Proposition 2.13).
 
 Nothing here is specific to BM25.  Applied to a cosine similarity the
-same procedure gives the monotone vector calibration of Section 4.8.
+same procedure gives the monotone vector calibration of Section 3.5.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ _MAD_TO_STD = 1.482602218505602
 _IQR_TO_STD = 1.3489795003921634
 
 def score_dispersion(scores: np.ndarray, method: str = "std") -> float:
-    """Dispersion ``sigma_q`` of a query's scores (Definition 3.12).
+    """Dispersion ``sigma_q`` of a query's scores (Section 2.4).
 
     Parameters
     ----------
@@ -93,7 +93,7 @@ def score_dispersion(scores: np.ndarray, method: str = "std") -> float:
 
 @dataclass(frozen=True)
 class QueryCalibration:
-    """Calibration of one query's scores (Procedure 3.14).
+    """Calibration of one query's scores (Section 2.4).
 
     The latent ranking score is ``slope * s - offset`` and the posterior
     is ``ceiling * sigmoid(ranking_score)``. Only at ceiling one are the
@@ -116,7 +116,7 @@ class QueryCalibration:
         Dispersion ``sigma_q`` used to standardize the score.
     kappa : float
         Dimensionless slope ``kappa`` (the discriminability index under
-        the equal-variance Gaussian reading of Section 3.1).
+        the equal-variance Gaussian reading of Section 2.4).
     """
 
     slope: float
@@ -128,12 +128,30 @@ class QueryCalibration:
     kappa: float
     ceiling: float = 1.0
     context: CalibrationContext = field(default_factory=CalibrationContext)
+    occupation_variance: float | None = None
 
     @property
     def count_calibration(self) -> CountCalibration:
         """The shared count model applied after the score's linear term."""
         return CountCalibration(
-            self.offset, self.expected_relevant, self.population_size, self.ceiling, self.context,
+            self.offset,
+            self.expected_relevant,
+            self.population_size,
+            self.ceiling,
+            self.context,
+            occupation_variance=self.occupation_variance,
+        )
+
+    def d_offset_d_count(self, *, variance_floor_ratio: float = 0.0) -> float:
+        """Implicit derivative ``dc_q / dR_q = -1 / (ceiling * V_q)`` (Remark 2.6)."""
+        return self.count_calibration.d_offset_d_count(
+            variance_floor_ratio=variance_floor_ratio,
+        )
+
+    def d_offset_d_log_count(self, *, variance_floor_ratio: float = 0.0) -> float:
+        """Implicit derivative ``dc_q / d(log R_q) = -R_q / (ceiling * V_q)`` (Remark 2.6)."""
+        return self.count_calibration.d_offset_d_log_count(
+            variance_floor_ratio=variance_floor_ratio,
         )
 
     @property
@@ -173,7 +191,7 @@ class QueryCalibration:
             Scores of the documents to calibrate.
         document_prior_log_odds : float, array, or None
             Optional document-quality prior ``logit P_0(d)`` appended as
-            one further additive term (Definition 3.15).  Pass the same
+            one further additive term (Theorem 2.10).  Pass the same
             values that were given to :func:`calibrate_query`, so that
             the offset matches.
 
@@ -212,7 +230,7 @@ class QueryCalibration:
 
         The evidence is the posterior log-odds with the prior removed.
         It is the quantity to add across conditionally independent
-        signals, with the prior added once (Theorem 5.13).
+        signals, with the prior added once (Theorem 4.3).
         """
         result = np.asarray(self.log_odds(scores, document_prior_log_odds)) - self.prior_log_odds
         return float(result) if np.ndim(result) == 0 else result
@@ -226,7 +244,7 @@ class QueryCalibration:
 
         For reporting and thresholding only.  At most
         ``expected_relevant / p`` documents of the reference population
-        can exceed probability ``p`` (Theorem 3.7).
+        can exceed probability ``p`` (Remark 2.7).
         """
         result = self.ceiling * np.asarray(
             sigmoid(self.ranking_score(scores, document_prior_log_odds))
@@ -238,7 +256,7 @@ class QueryCalibration:
         score_upper_bound: np.ndarray | float,
         document_prior_upper_bound: float | None = None,
     ) -> np.ndarray | float:
-        """Exact bound on latent ranking scores (Theorem 3.20).
+        """Exact bound on latent ranking scores (Theorem 2.10).
 
         A BM25 score upper bound ``U`` maps to the log-odds upper bound
         ``slope * U - offset``, valid for every document with score at
@@ -299,13 +317,13 @@ def calibrate_query(
     intercept: str = "exact",
     context: CalibrationContext | None = None,
 ) -> QueryCalibration:
-    """Calibrate the scores of one query (Procedure 3.14).
+    """Calibrate the scores of one query (Sections 2.3-2.5).
 
     1. ``sigma_q`` is the dispersion of the matching scores and
-       ``alpha_q = kappa / sigma_q`` (Definition 3.12).
+       ``alpha_q = kappa / sigma_q`` (Section 2.4).
     2. The offset ``c_q`` is the root of the count constraint
        ``sum_d sigmoid(alpha_q * s_d - c_q) = R_q / ceiling`` over the
-       reference population (Corollary 3.24).
+       reference population (Theorem 2.4, Corollary 2.12).
 
     Parameters
     ----------
@@ -316,11 +334,11 @@ def calibrate_query(
     kappa : float
         Dimensionless slope shared across queries; must be positive.
         The slope, count, and ceiling cannot be identified from scores
-        alone (Propositions 3.13 and 3.26).
+        alone (Propositions 2.9 and 2.14).
     expected_relevant : float
         Expected number of relevant documents ``R_q`` in the reference
         population.  In the dilute regime every posterior is
-        proportional to it (Eq. 3.4).
+        proportional to it (Corollary 2.5, Eq. 2.4).
     ceiling : float
         Posterior upper asymptote in (0, 1]. The count must be less than
         ``ceiling * population_size``. A lower ceiling redistributes
@@ -333,14 +351,14 @@ def calibrate_query(
         documents.
     unscored_score : float
         Known common score of documents that were not scored (0 for a
-        lexical non-match, Remark 3.10). This is not an estimate of
+        lexical non-match, Section 2.3). This is not an estimate of
         unknown dense or pruned scores; use a weighted tail sample for
         those populations.
     dispersion : str
         Dispersion statistic: ``"std"``, ``"mad"`` or ``"iqr"``.
     scale : float or None
         Explicit ``sigma_q``.  When given, ``dispersion`` is not used.
-        This is how index-derived statistics enter (Section 3.4).
+        This is how index-derived or tail-unit statistics enter.
     fallback_scale : float or None
         ``sigma_q`` to use when the matching scores have no dispersion
         (fewer than two matching documents, or all scores equal), for
@@ -356,13 +374,13 @@ def calibrate_query(
         retrieved list plus a weighted sample of the tail.
     document_prior_log_odds : array or None
         Document-quality prior ``logit P_0(d)`` of the scored documents
-        (Definition 3.15).  The offset is then solved with the prior
+        (Theorem 2.10).  The offset is then solved with the prior
         term included.
     unscored_prior_log_odds : float
         ``logit P_0`` shared by the documents that were not scored.
     intercept : str
         ``"exact"`` solves the count constraint; ``"dilute"`` returns
-        the closed form of Corollary 3.8, which overestimates the offset
+        the closed form of Corollary 2.5, which overestimates the offset
         whenever some posterior is not small.
 
     Returns
@@ -481,6 +499,7 @@ def calibrate_query(
         kappa=float(kappa),
         ceiling=float(ceiling),
         context=count_calibration.context,
+        occupation_variance=count_calibration.occupation_variance,
     )
 
 
@@ -501,16 +520,16 @@ def calibrate_query_from_tail_sample(
 ) -> QueryCalibration:
     """Calibrate one query from a retrieved top-k list plus a tail sample.
 
-    Implements Section 3.3 (level 2) of "From Scores to Evidence". The
-    ``k`` retrieved scores enter the count constraint with weight 1, and
-    the ``m`` scores sampled uniformly from the remaining ``N - k``
-    unscored documents enter with multiplicity ``(N - k) / m`` so total
-    population weight equals ``population_size``.
+    Implements the tail-sample approximation of Section 2.3 of "From Scores
+    to Evidence". The ``k`` retrieved scores enter the count constraint with
+    weight 1, and the ``m`` scores sampled uniformly from the remaining
+    ``N - k`` unscored documents enter with multiplicity ``(N - k) / m`` so
+    total population weight equals ``population_size``.
 
     When ``scale`` is omitted, dispersion is estimated from matching
     scores (those strictly above ``match_threshold`` when set, or all
     supplied scores when ``match_threshold is None``). For dense
-    similarities, pass ``scale=tail_scale(top_scores)`` (Section 4.8) and
+    similarities, pass ``scale=tail_scale(top_scores)`` (Section 3.5) and
     ``match_threshold=None``.
     """
     top = np.asarray(top_scores, dtype=np.float64).ravel()

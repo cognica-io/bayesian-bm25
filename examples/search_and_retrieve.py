@@ -6,8 +6,8 @@
 
 """Scenario: End-to-end search with per-query calibration and BMW pruning.
 
-Uses ``BayesianBM25Scorer(calibration="query")`` (Procedure 3.14 and
-Section 3.9 of "From Scores to Evidence") to obtain scale-equivariant,
+Uses ``BayesianBM25Scorer(calibration="query")`` (Sections 2.3-2.5 and
+Theorem 2.10 of "From Scores to Evidence") to obtain scale-equivariant,
 count-constrained relevance probabilities while keeping ranking and
 Block-Max WAND pruning in unsaturated latent ranking-score space.
 

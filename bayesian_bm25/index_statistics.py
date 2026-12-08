@@ -4,16 +4,16 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Index-derived query background and local density statistics (Section 4.7).
+"""Index-derived query background and local density statistics (Section 3.4).
 
-Implements index-agnostic pure-NumPy helpers for both ANN index families
-analyzed in Section 4.7 of "From Scores to Evidence":
+Implements index-agnostic pure-NumPy helpers for ANN vector indexes:
 
-* **IVF (Proposition 4.17)**: :func:`ivf_query_background_moments` composes
+* **IVF (Proposition 3.4)**: :func:`ivf_query_background_moments` composes
   a query's full-corpus cosine-distance mean and standard deviation from
   per-cell centroid sums ``A_c = sum a_x``, squared sums ``B_c = sum a_x^2``,
-  centroid similarities ``s_c``, and probed-cell candidate scores in
-  ``O(n_cells + n_probed_candidates)`` time.
+  centroid similarities ``s_c``, optional cross-term inner products
+  ``<q, w_c> = sqrt(1 - s_c^2) * C_c(q)``, and probed-cell candidate scores
+  in ``O(n_cells + n_probed_candidates)`` time.
 * **HNSW / graph indexes**: :func:`hnsw_trajectory_density_sample`,
   :func:`hnsw_edge_background_moments`, and :func:`hnsw_local_density_prior`
   extract local density priors and search-trajectory samples from graph
@@ -42,18 +42,24 @@ def ivf_query_background_moments(
     candidate_member_cosines: np.ndarray,
     *,
     excluded_unprobed_scores: np.ndarray | None = None,
+    cell_cross_dots: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """Compose a query's corpus cosine-distance moments from IVF cell stats.
 
-    Implements Proposition 4.17 of "From Scores to Evidence":
+    Implements Proposition 3.4 of "From Scores to Evidence": when each unit
+    centroid ``c`` is the exact normalized mean of its members,
 
         sum_{x in c} <q, x>   = s_c * A_c
         sum_{x in c} <q, x>^2 = s_c^2 * B_c + (1 - s_c^2) * T_c(q)
+                                + 2 * s_c * sqrt(1 - s_c^2) * C_c(q)
 
-    where ``A_c = sum_{x in c} a_x``, ``B_c = sum_{x in c} a_x^2``, and
+    where ``A_c = sum_{x in c} a_x``, ``B_c = sum_{x in c} a_x^2``,
     ``T_c(q) / (N_c - B_c)`` (the reciprocal effective dimension) is
     estimated from the probed cells whose exact similarities are already
-    computed during search. Probed cells contribute their exact observed
+    computed during search, and
+    ``sqrt(1 - s_c^2) * C_c(q) = <q, sum_{x in c} a_x (x - a_x c)>``.
+    When ``cell_cross_dots`` is omitted, ``C_c(q)`` is neglected as in
+    Section 3.4. Probed cells always contribute their exact observed
     similarities.
 
     Parameters
@@ -81,6 +87,11 @@ def ivf_query_background_moments(
         Exact cosine similarities of any excluded documents (such as a copy
         of the query) residing in unprobed cells, subtracted from the first
         and second moment totals.
+    cell_cross_dots : array of shape (n_cells,) or None
+        Optional inner products ``<q, w_c>`` where
+        ``w_c = sum_{x in c} a_x (x - a_x c)``, supplying the exact
+        cross-term ``2 * s_c * <q, w_c> = 2 * s_c * sqrt(1 - s_c^2) * C_c(q)``
+        of Proposition 3.4 for unprobed cells.
 
     Returns
     -------
@@ -135,6 +146,11 @@ def ivf_query_background_moments(
             + orthogonal_scale * (1.0 - s * s) * (pops[unprobed] - b_sums[unprobed])
         )
     )
+    if cell_cross_dots is not None:
+        cross = np.asarray(cell_cross_dots, dtype=np.float64).ravel()
+        if cross.size != n_cells or not np.all(np.isfinite(cross)):
+            raise ValueError("cell_cross_dots must be finite and have length n_cells")
+        second += 2.0 * float(np.sum(s * cross[unprobed]))
     n_total = float(scores.size) + float(np.sum(pops[unprobed]))
 
     if excluded_unprobed_scores is not None:
@@ -163,11 +179,11 @@ def hnsw_trajectory_density_sample(
 ) -> np.ndarray:
     """Extract local neighborhood distances from an HNSW search trajectory.
 
-    In an HNSW search (Section 4.7), upper-layer hops and outer beam edges
+    In an HNSW search (Section 5.5), upper-layer hops and outer beam edges
     visit distant nodes while the converged search concentrates in the
     query's local neighborhood. Retaining the closest ``terminal_fraction``
     of visited distances (excluding exact/near query copies below
-    ``duplicate_threshold`` per Remark 4.12) yields a local sample for
+    ``duplicate_threshold`` per Section 3.2) yields a local sample for
     ``VectorProbabilityTransform``.
     """
     d = np.asarray(visited_distances, dtype=np.float64).ravel()
@@ -232,7 +248,7 @@ def hnsw_local_density_prior(
     *,
     gamma: float = 1.0,
 ) -> float | np.ndarray:
-    """Graph-edge sparsity prior for HNSW nodes (Section 4.7).
+    """Graph-edge sparsity prior for HNSW nodes (Section 5.5).
 
         prior = sigmoid(gamma * (local_edge_distance / global_median_edge - 1))
 

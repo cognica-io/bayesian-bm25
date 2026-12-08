@@ -17,7 +17,7 @@ from bayesian_bm25.query_calibration import QueryCalibration
 
 
 class BlockMaxIndex:
-    """Block-max index for BMW-style upper bounds (Theorem 3.20).
+    """Block-max index for BMW-style upper bounds (Theorem 2.10).
 
     Partitions documents into fixed-size blocks and stores per-block
     maximum BM25 contribution for each term.  Block-level upper bounds
@@ -145,10 +145,10 @@ class BlockMaxIndex:
         transform: BayesianProbabilityTransform | QueryCalibration,
         p_max: float | None = None,
     ) -> float:
-        """Bayesian probability upper bound for a block (Theorem 3.20).
+        """Bayesian probability upper bound for a block (Theorem 2.10).
 
         For pruning high-scoring queries where probabilities saturate
-        (Remark 3.19), prefer :meth:`bayesian_block_upper_bound_ranking_score`
+        (Theorem 2.10), prefer :meth:`bayesian_block_upper_bound_ranking_score`
         or :meth:`bayesian_block_upper_bound_log_odds`.
         """
         block_max = self.block_upper_bound(term_idx, block_id)
@@ -167,7 +167,7 @@ class BlockMaxIndex:
         calibrator: BayesianProbabilityTransform | QueryCalibration,
         p_max: float | None = None,
     ) -> float:
-        """Safe posterior log-odds upper bound for a block (Theorem 3.20)."""
+        """Safe posterior log-odds upper bound for a block (Theorem 2.10)."""
         return self._score_to_bound_log_odds(
             self.block_upper_bound(term_idx, block_id), calibrator, p_max,
         )
@@ -182,7 +182,7 @@ class BlockMaxIndex:
         """Safe unsaturated ranking-score upper bound for a block.
 
         Retains strict ordering even when ``QueryCalibration.ceiling < 1``
-        causes posterior log-odds to saturate (Proposition 3.25).
+        causes posterior log-odds to saturate (Proposition 2.13).
         """
         return self._score_to_bound_ranking_score(
             self.block_upper_bound(term_idx, block_id), calibrator, p_max,

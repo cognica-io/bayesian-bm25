@@ -6,7 +6,7 @@ The reference implementation of the [Bayesian BM25](https://doi.org/10.5281/zeno
 
 The latest paper, *From Scores to Evidence* (November 14, 2026), distinguishes a coherent score model, its identifiability, and empirical probability calibration. Given a slope, a reference population, and an expected relevant count, consistency determines the query intercept. The slope, count, and relevance ceiling require assumptions or judgments. True prior-free likelihood ratios add under conditional independence; normalized Logarithmic Opinion Pooling is a separate operation. The benchmark section reports the two-signal BM25 and all-MiniLM-L6-v2 evaluation, with additional paper experiments documented separately.
 
-The [implementation and reproduction guide](docs/evidence-calibration.md) maps the revised theory to the APIs, population metadata, vector backgrounds, and the 23-table experiment. A complete [evidence calibration example](examples/evidence_calibration.py) shows the source and target priors explicitly.
+The [implementation and reproduction guide](docs/evidence-calibration.md) maps the revised theory to the APIs, population metadata, vector backgrounds, and the Section 5 / Appendix A tables (plus the full 23-table archive). A complete [evidence calibration example](examples/evidence_calibration.py) shows the source and target priors explicitly.
 
 The [reproduction record](docs/evidence-reproduction.md) reports the new text-identity runs for both encoders and links the generated results. Additional calibration comparisons and cost measurements live under `benchmarks/additional/` with separate result files.
 
@@ -17,18 +17,18 @@ Standard BM25 produces scores whose units vary across queries. The recommended q
 Key capabilities:
 
 - **Score-to-probability transform** -- model relevance probabilities from BM25 scores, an optional document prior, and supplied or learned calibration parameters
-- **Per-query calibration** -- `BayesianBM25Scorer(calibration="query")` and `calibrate_query()` set the slope to `kappa / sigma_q`, the evidence per standard deviation of a query's matching scores, and solve the offset from the count constraint `sum_d P(R=1 | s_d) = expected_relevant` ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Theorem 3.7, Procedure 3.14); the result is a monotone transform of the BM25 score per query, invariant to the scale of the scores, with at most `expected_relevant / p` documents above probability `p`
-- **Relevance ceiling** -- `calibrate_count()` and `calibrate_query(..., ceiling=...)` implement `P = ceiling * sigmoid(ranking_score)` with the offset solved at `expected_relevant / ceiling`; posterior log-odds and prior-free evidence describe this capped posterior, while `ranking_score()` preserves ordering at its numerical ceiling
-- **Judgment calibration & quadrature** -- `select_judgment_strata()`, `estimate_ceiling_from_judgments()`, `fit_ceiling_and_slope()`, and `fit_standardized_slopes()` estimate ceilings and standardized slopes from small judgment budgets (30 to 90 labels) with `LogisticPopulation` pure-NumPy discrete Gaussian quadrature and exact fallback ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 3.9, Proposition 3.22, Remark 3.27)
-- **Sub-linear calibration & BMW pruning** -- `TermIndexStatistics`, `calibrate_query_from_tail_sample()`, `BlockMaxIndex.build_sparse()`, and `BayesianBM25Scorer.retrieve_pruned()` support `O(|q|)` factorized and tail-sample intercepts plus exact Block-Max WAND pruning in unsaturated log-odds and latent ranking scores ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Sections 3.3-3.4, Theorem 3.20)
-- **Dense tail units** -- `tail_scale(retrieved_similarities, k=...)` measures mean excess over the k-th best score; pass it as `scale` to calibrate the full population or a weighted tail sample, keeping the scale sample separate from the count population
-- **Multi-signal hybrid pipeline & query priors** -- `HybridEvidencePipeline` combines two or more retrieval signals (BM25, dense tail/bulk units, calibrated neural rerankers, metadata) with explicit non-match scoring, correlation-aware fusion (`pooled`, `additive`, `gaussian`), post-fusion count/ceiling calibration, and `QueryPrior` / `apply_answerability_gate()` for unanswerable queries
-- **Text identity & deduplication** -- `deduplicate_corpus()`, `merge_alias_judgments()`, `exclude_query_copies()`, and `find_near_duplicates()` implement exact and near-duplicate corpus canonicalization before indexing and calibration ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 6.2 & 6.10)
-- **Log-odds ranking and fusion** -- `score_to_log_odds()`, `get_log_odds()`, `log_odds_fusion()`, `log_odds_or()` / `log_odds_and()` / `log_odds_not()` and the `from_log_odds` / `return_log_odds` options of the fusion classes keep every step in log-odds; a probability rounds to 1 above about 36.7 in log-odds and is clamped at about 23.0, after which documents tie and their order is decided by tie-breaking
+- **Per-query calibration** -- `BayesianBM25Scorer(calibration="query")` and `calibrate_query()` set the slope to `kappa / sigma_q`, the evidence per standard deviation of a query's matching scores, and solve the offset from the count constraint `sum_d P(R=1 | s_d) = expected_relevant` ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Theorem 2.4, Section 2.4); the result is a monotone transform of the BM25 score per query, invariant to the scale of the scores, with at most `expected_relevant / p` documents above probability `p`; `occupation_variance()` and `offset_sensitivity()` (Remark 2.6, Eq. 2.5) expose the exact implicit derivatives `dc_q / dR_q` and `dc_q / d(log R_q)` directly from the converged Newton state
+- **Relevance ceiling** -- `calibrate_count()` and `calibrate_query(..., ceiling=...)` implement `P = ceiling * sigmoid(ranking_score)` with the offset solved at `expected_relevant / ceiling` (Definition 2.11, Corollary 2.12); posterior log-odds and prior-free evidence describe this capped posterior, while `ranking_score()` preserves ordering at its numerical ceiling
+- **Judgment calibration & quadrature** -- `select_judgment_strata()`, `estimate_ceiling_from_judgments()`, `fit_ceiling_and_slope()`, and `fit_standardized_slopes()` estimate ceilings and standardized slopes from small judgment budgets (30 to 90 labels) with `LogisticPopulation` pure-NumPy discrete Gaussian quadrature and exact fallback ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 2.5, Remark 2.15, Section 5.4)
+- **Sub-linear calibration & BMW pruning** -- `TermIndexStatistics`, `calibrate_query_from_tail_sample()`, `BlockMaxIndex.build_sparse()`, and `BayesianBM25Scorer.retrieve_pruned()` support `O(|q|)` factorized and tail-sample intercepts plus exact Block-Max WAND pruning in unsaturated log-odds and latent ranking scores ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 2.3, Theorem 2.10)
+- **Dense tail units** -- `tail_scale(retrieved_similarities, k=...)` measures mean excess `m_q` over the k-th best score (Section 3.5, where `theta = 1` marks the critical Zipf-like boundary); pass it as `scale` to calibrate the full population or a weighted tail sample, keeping the scale sample separate from the count population
+- **Multi-signal hybrid pipeline & query priors** -- `HybridEvidencePipeline` combines two or more retrieval signals (BM25, dense tail/bulk units, calibrated neural rerankers, metadata) with explicit non-match scoring, optional pre-fusion per-signal eliteness ceilings vs. post-fusion judgment ceilings (Remark 2.15), correlation-aware fusion (`pooled`, `additive`, `gaussian`), post-fusion count/ceiling calibration, and `QueryPrior` (separating fixed-cardinality counts from intensive `PrevalenceQueryPriorProvider` rates rescaled to `N_q`, Section 6.2) plus `apply_answerability_gate()` (Remark 2.7)
+- **Text identity & deduplication** -- `deduplicate_corpus()`, `merge_alias_judgments()`, `exclude_query_copies()`, and `find_near_duplicates()` implement exact and near-duplicate corpus canonicalization before indexing and calibration ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Section 5.1 & 5.5)
+- **Log-odds ranking and fusion** -- `score_to_log_odds()`, `get_log_odds()`, `log_odds_fusion()`, `log_odds_or()` / `log_odds_and()` / `log_odds_not()` and the `from_log_odds` / `return_log_odds` options of the fusion classes keep every step in log-odds; in IEEE-754 binary64, `1 / (1 + exp(-x))` rounds to 1 above `53 * ln(2) ~= 36.74` (and correctly rounded `sigmoid` saturates at `54 * ln(2) ~= 37.43`), while epsilon-clamping at `1e-10` caps resolution at `23.03` nats (Theorem 2.10)
 - **Base rate calibration** -- corpus-level base rate prior estimated from score distribution (95th percentile, mixture model, or elbow detection) decomposes the posterior into three additive log-odds terms; scores alone cannot identify the prevalence, so each of these rules adds a shape assumption (see the benchmarks below for how far that goes)
 - **Parameter learning** -- batch gradient descent or online SGD with EMA-smoothed gradients and Polyak averaging, with three training modes: balanced (C1), prior-aware (C2), and prior-free (C3)
 - **Probabilistic fusion** -- combine multiple probability signals using AND, OR, NOT, and log-odds conjunction with multiplicative confidence scaling, optional per-signal reliability weights (Log-OP), and sparse signal gating (ReLU/Swish/GELU/Softplus activations from [Jeong, 2026b](https://doi.org/10.5281/zenodo.18512411), Theorems 6.5.3/6.7.4/6.8.1/Remark 6.5.4) with generalized beta control (Theorem 6.7.6)
-- **Correlation-aware confidence scaling** -- `effective_signal_count()`, `confidence_exponent()` and `gaussian_evidence_weights()` give the exact scaling and weights for correlated Gaussian evidence ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Theorem 5.8): `n` equicorrelated signals are worth `n / (1 + (n - 1) r)` independent ones, and the square-root law is the special case `r = 1 / (1 + sqrt(n))`; `solve_offset()` enforces a supplied total after pooling
+- **Correlation-aware confidence scaling** -- `effective_signal_count()`, `confidence_exponent()` and `gaussian_evidence_weights()` give the exact scaling and weights for correlated Gaussian evidence ([Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Theorem 4.2): `n` equicorrelated signals are worth `n / (1 + (n - 1) r)` independent ones, and the square-root law is the special case `r = 1 / (1 + sqrt(n))`; `solve_offset()` enforces a supplied total after pooling
 - **Learnable fusion weights** -- `LearnableLogOddsWeights` learns per-signal reliability from labeled data via a Hebbian gradient that is backprop-free, starting from Naive Bayes uniform initialization (Remark 5.3.2); supports optional `base_rate` additive bias in log-odds space
 - **Attention-based fusion** -- `AttentionLogOddsWeights` learns query-dependent signal weights via attention mechanism ([Jeong, 2026b](https://doi.org/10.5281/zenodo.18512411), Section 8), with exact attention pruning via `compute_upper_bounds()` and `prune()` (Theorem 8.7.1); supports optional `base_rate`
 - **Multi-head attention** -- `MultiHeadAttentionLogOddsWeights` creates multiple independent attention heads with different initializations and averages their log-odds for more robust fusion (Remark 8.6, Corollary 8.7.2)
@@ -37,7 +37,7 @@ Key capabilities:
 - **Temporal adaptation** -- `TemporalBayesianTransform` uses exponential decay to weight recent observations more heavily in `fit()`, tracking concept drift in non-stationary relevance patterns (Section 12.2 #3)
 - **Hybrid search** -- `calibrate_query()` applies a monotone score model to cosine similarities, including tail units and a supplied count; the earlier `cosine_to_probability()` only rescales cosine scores into the unit interval and does not identify relevance probabilities
 - **Vector score models** -- `VectorProbabilityTransform` distinguishes a non-relevant background (add the log density ratio to the prior log-odds) from a marginal background (`P = base_rate * relevance_recall * f_R / f_G`). `fit_background()` defaults to a marginal KDE; Gaussian moments are an explicit shape model. `evidence()` removes the prior from the selected posterior. `calibrate_with_sample()` separates the retrieved density sample from evaluation points. External weights take precedence over gap detection, and `duplicate_threshold` excludes copies of the query from density estimation.
-- **Index-derived IVF & HNSW statistics** -- `ivf_query_background_moments()`, `hnsw_trajectory_density_sample()`, `hnsw_edge_background_moments()`, `hnsw_local_density_prior()`, `ivf_density_prior()`, and `knn_density_prior()` derive query-specific backgrounds and density priors directly from ANN index structures ([Jeong, 2026c](https://doi.org/10.5281/zenodo.19181568), Strategy 4.6.2; [Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Proposition 4.17 & Section 4.7)
+- **Index-derived IVF & HNSW statistics** -- `ivf_query_background_moments()`, `hnsw_trajectory_density_sample()`, `hnsw_edge_background_moments()`, `hnsw_local_density_prior()`, `ivf_density_prior()`, and `knn_density_prior()` derive query-specific backgrounds and density priors directly from ANN index structures ([Jeong, 2026c](https://doi.org/10.5281/zenodo.19181568), Strategy 4.6.2; [Jeong, 2026d](https://doi.org/10.5281/zenodo.20768747), Proposition 3.4 & Section 3.4)
 - **WAND & Block-Max WAND pruning** -- `wand_upper_bound()` / `wand_upper_bound_log_odds()`, `QueryCalibration.upper_bound_log_odds()` / `upper_bound_ranking_score()`, and `BlockMaxIndex` (`build_sparse()`, `query_block_upper_bound_ranking_score()`, `query_block_upper_bound_log_odds()`) provide exact block-level upper bounds without probability saturation
 - **Calibration metrics** -- `calibration_report_from_log_odds()` and `CalibrationAccumulator` report log-loss skill, count ratio, and calibration slope with an explicit `CalibrationContext`; probability-input ECE, Brier, and reliability reports remain available
 - **Fusion debugger** -- `FusionDebugger` records every intermediate value through the full pipeline (likelihood, prior, posterior, fusion, ceiling, unsaturated ranking score, and source/target priors via `trace_evidence_document()` and `trace_calibrated_vector()`) for transparent inspection, document comparison, and crossover detection
@@ -187,7 +187,7 @@ from bayesian_bm25 import (
 # Combine BM25, dense similarities (tail units), and an extra signal (e.g. reranker)
 pipeline = HybridEvidencePipeline(
     fusion="pooled",
-    alpha="correlation",           # Theorem 5.8 correlation-aware scaling
+    alpha="correlation",           # Theorem 4.2 correlation-aware scaling
     dense_unit="tail",
     tail_depth=100,
     ceiling=0.7,
@@ -245,10 +245,10 @@ from bayesian_bm25 import (
 # Select up to 30 documents per stratum across [0.9, 1], [0.3, 0.9), [0.03, 0.3)
 strata = select_judgment_strata(uncalibrated_probs, per_stratum=30, seed=42)
 
-# Remark 3.27: exact observed fraction in the sure stratum (no shrinkage/pseudocount)
+# Remark 2.15: exact observed fraction in the sure stratum (no shrinkage/pseudocount)
 ceil_est = estimate_ceiling_from_judgments(sure_labels, probabilities=sure_probs)
 
-# Section 3.9 / 6.8: grid MLE over (ceiling, slope) using LogisticPopulation quadrature
+# Section 2.5 / 5.4: grid MLE over (ceiling, slope) using LogisticPopulation quadrature
 fitted = fit_ceiling_and_slope(
     population_evidences, query_indices, doc_indices, labels,
     expected_relevant=1.5, mode="both",
@@ -653,7 +653,7 @@ transform.fit(scores, labels, mode="prior_free")
 
 Evaluated on the same 5 [BEIR](https://github.com/beir-cellar/beir) datasets using two signals: BM25 and all-MiniLM-L6-v2. Each signal retrieves top-1000 documents; fusion uses their union and pytrec_eval. BM25 uses k1=1.2, b=0.75, the Lucene variant, Snowball English stemming, and English stop-word removal. Exact-text identity merges duplicate texts and excludes query copies before scoring; all 3,569 canonical test queries are evaluated. Rankings retain unsaturated log-odds. Averages use unrounded scores and give each collection equal weight. The reproduction commands below regenerate these measurements; `-o <path>` writes raw results, per-query metrics, and training provenance to a local JSON file.
 
-The `Additive-` rows report all seven variants of Equation (5.2) in Table 17 of *From Scores to Evidence*. They are measured by [reevaluation.py](benchmarks/reevaluation.py) alongside BM25, dense retrieval, RRF, convex combination, and the earlier range-normalized `Bayesian-Balanced` method. The latter is a ranking baseline, not the new posterior.
+The `Additive-` rows report all seven variants of Equation (4.5) in Table 1 of *From Scores to Evidence*. They are measured by [reevaluation.py](benchmarks/reevaluation.py) alongside BM25, dense retrieval, RRF, convex combination, and the earlier range-normalized `Bayesian-Balanced` method. The latter is a ranking baseline, not the new posterior.
 
 #### NDCG@10
 
@@ -695,7 +695,7 @@ The `Additive-` rows report all seven variants of Equation (5.2) in Table 17 of 
 
 The label-free Gaussian density ratio gained 1.40 NDCG@10 points over RRF (95% paired query bootstrap interval [+0.93, +1.86]). Fitting its lexical parameters gained another 0.20 points [+0.07, +0.34]. Against the earlier `Bayesian-Balanced`, the differences were -0.35 [-0.72, +0.01] without labels and -0.15 [-0.51, +0.20] with fitting. Neither comparison establishes an improvement over `Bayesian-Balanced`. Intervals use 10,000 paired resamples within collections and give each collection equal weight.
 
-The marginal-background rerun differs from the printed Table 17 on one query: NFCorpus is 34.65 rather than 34.76 (five-collection average 42.85 rather than 42.87). Query `PLAIN-1098` has no BM25 matches and ties at the head of the rerun; a direct kernel-density calculation gives the same NDCG@10 of zero for that query.
+The marginal-background rerun differs from the printed Table 1 on one query: NFCorpus is 34.65 rather than 34.76 (five-collection average 42.85 rather than 42.87). Query `PLAIN-1098` has no BM25 matches and ties at the head of the rerun; a direct kernel-density calculation gives the same NDCG@10 of zero for that query.
 
 #### MAP@10
 
@@ -820,7 +820,7 @@ Attention, normalized-attention, multi-head, vector-attention, `Additive-QueryFi
 
 The dense-only baselines, weighting-source comparison, and bandwidth ablation evaluate the framework from [Jeong, 2026c](https://doi.org/10.5281/zenodo.19181568) ("Vector Scores as Likelihood Ratios"). The fused calibration rows also evaluate *From Scores to Evidence*.
 
-**Calibration baselines** -- ECE uses ten equal-width probability bins over the union of the BM25 and dense lists, with unjudged documents labeled non-relevant. Lower is better; 0.000 is rounded to three decimals. The first three rows predict relevance from the dense signal alone (Section 8.2); Platt scaling uses held-out predictions from five-fold CV. The `Additive-` rows score the same candidates with both signals. The two `Pooled-tail` rows use the training folds' mean relevant count and differ only in whether the ceiling and slope are fixed at one or fitted on those folds (Section 6.8). They give the same ranking. RRF does not predict a probability, so it has no ECE or Brier score. The runners also report Brier and log loss.
+**Calibration baselines** -- ECE uses ten equal-width probability bins over the union of the BM25 and dense lists, with unjudged documents labeled non-relevant. Lower is better; 0.000 is rounded to three decimals. The first three rows predict relevance from the dense signal alone (Section 8.2); Platt scaling uses held-out predictions from five-fold CV. The `Additive-` rows score the same candidates with both signals. The two `Pooled-tail` rows use the training folds' mean relevant count and differ only in whether the ceiling and slope are fixed at one or fitted on those folds (Section 5.4). They give the same ranking. RRF does not predict a probability, so it has no ECE or Brier score. The runners also report Brier and log loss.
 
 | Method | ArguAna ECE | FiQA ECE | NFCorpus ECE | SciDocs ECE | SciFact ECE |
 |---|---|---|---|---|---|
@@ -895,7 +895,7 @@ The bandwidth rows use the same queries and candidate populations. The corrected
 | Bayesian-Balanced-Tuned | Bayesian-Balanced + supervised `BayesianProbabilityTransform.fit()` + grid search over base_rate and fusion_weight |
 | Bayesian-Hybrid-AND-Tuned | `log_odds_conjunction` of Bayesian BM25 and dense probs with tuned alpha |
 | Bayesian-Tuned | Sparse-only Bayesian BM25 with tuned alpha, beta, and base_rate (no dense signal) |
-| Additive-Corpus-DensityRatio | Equation (5.2) control: corpus-level lexical calibration plus a dense distance-density ratio with a Gaussian background. |
+| Additive-Corpus-DensityRatio | Equation (4.5) control: corpus-level lexical calibration plus a dense distance-density ratio with a Gaussian background. |
 | Additive-Query-DensityRatio | Same fusion with a query-specific BM25 scale and intercept; fixes the lexical slope in standardized units and the expected relevant count at one. |
 | Additive-QueryFit-DensityRatio | Same Gaussian density-ratio model, with lexical slope and mean relevant count estimated on the training folds. |
 | Additive-Query-DensityRatio-Marginal | Replaces the Gaussian background with a kernel estimate of the marginal distance density, keeping the same additive formula. |
@@ -917,10 +917,10 @@ python -m benchmarks.hybrid_beir -d <beir-data-dir>
 # With tuning (auto-estimation + supervised learning + grid search)
 python -m benchmarks.hybrid_beir -d <beir-data-dir> --tune
 
-# From Scores to Evidence: Table 17 ranking, held-out fits, and candidate-pool calibration
+# From Scores to Evidence: Section 5 (Table 1-5) ranking, held-out fits, and calibration
 python -m benchmarks.reevaluation -d <beir-data-dir> --model all-MiniLM-L6-v2 --identity text --folds 5 -o <output-dir>/reevaluation.json
 
-# Section 6.8: held-out probability ceilings and slopes
+# Section 5.4 (Table 6 & Appendix A.4): held-out probability ceilings and slopes
 python -m benchmarks.ceiling_slope -d <beir-data-dir> --model all-MiniLM-L6-v2 --identity text --folds 5 -o <output-dir>/ceiling_slope.json
 
 # Download BEIR datasets automatically

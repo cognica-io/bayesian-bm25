@@ -61,9 +61,8 @@ class SimpleIVF:
         self.avg_population = float(np.mean(self.cell_populations))
 
         # Per-cell sums of the cosine between each member and its
-        # centroid, and of its square.  Two numbers per cell are all the
-        # index needs to hold to estimate the background of any query
-        # (see query_background).
+        # centroid, of its square, and the optional cross-term vector
+        # w_c = sum_{x in c} a_x * (x - a_x * c) of Proposition 3.4.
         member_cosine = 1.0 - self.background_distances
         self.cell_cosine_sums = np.bincount(
             self.assignments, weights=member_cosine, minlength=self.n_cells,
@@ -72,6 +71,13 @@ class SimpleIVF:
             self.assignments, weights=member_cosine * member_cosine,
             minlength=self.n_cells,
         )
+        emb64 = self.embeddings.astype(np.float64, copy=False)
+        cent64 = self.centroids.astype(np.float64, copy=False)
+        weighted_orth = member_cosine[:, np.newaxis] * (
+            emb64 - member_cosine[:, np.newaxis] * cent64[self.assignments]
+        )
+        self.cell_cross_vectors = np.zeros((self.n_cells, self.dim), dtype=np.float64)
+        np.add.at(self.cell_cross_vectors, self.assignments, weighted_orth)
 
     @classmethod
     def build(
@@ -81,6 +87,7 @@ class SimpleIVF:
         n_cells: int | None = None,
         max_iterations: int = 10,
         seed: int = 42,
+        recenter_centroids: bool = False,
     ) -> SimpleIVF:
         embeddings = _l2_normalize_rows(np.asarray(embeddings, dtype=np.float32))
         n_docs, dim = embeddings.shape
@@ -126,6 +133,18 @@ class SimpleIVF:
         final_sims = embeddings @ centroids.T
         assignments = np.argmax(final_sims, axis=1).astype(np.int32)
         counts = np.bincount(assignments, minlength=n_cells).astype(np.int32)
+        if recenter_centroids:
+            # Make each non-empty centroid the exact normalized mean of its
+            # assigned members so Proposition 3.4's first-moment identity
+            # sum_{x in c} <q, x> = s_c * A_c holds exactly.
+            recentered = np.zeros((n_cells, dim), dtype=np.float64)
+            np.add.at(recentered, assignments, embeddings.astype(np.float64))
+            nonempty = counts > 0
+            norms = np.linalg.norm(recentered[nonempty], axis=1, keepdims=True)
+            centroids = centroids.copy()
+            centroids[nonempty] = (
+                recentered[nonempty] / np.maximum(norms, _EPSILON)
+            ).astype(np.float32)
 
         order = np.argsort(assignments, kind="stable")
         offsets = np.zeros(n_cells + 1, dtype=np.int64)
@@ -167,6 +186,7 @@ class SimpleIVF:
         *,
         query_vector: np.ndarray | None = None,
         excluded_indices: np.ndarray | None = None,
+        use_cross_term: bool = False,
     ) -> tuple[float, float]:
         """Mean and standard deviation of a query's cosine distance over the corpus.
 
@@ -238,6 +258,18 @@ class SimpleIVF:
                     self.embeddings[unscored] @ (vector / norm), dtype=np.float64,
                 )
 
+        cell_cross_dots: np.ndarray | None = None
+        if use_cross_term:
+            if query_vector is None:
+                raise ValueError("query_vector is required when use_cross_term=True")
+            qv = np.asarray(query_vector, dtype=np.float64)
+            q_norm = float(np.linalg.norm(qv))
+            if qv.shape != (self.dim,) or not np.all(np.isfinite(qv)) or q_norm <= 0.0:
+                raise ValueError(
+                    "query_vector must be a finite nonzero vector of index dimension"
+                )
+            cell_cross_dots = self.cell_cross_vectors @ (qv / q_norm)
+
         candidate_member_cosines = (
             1.0 - self.background_distances[candidate_indices]
             if len(candidate_indices) > 0
@@ -253,6 +285,7 @@ class SimpleIVF:
             cells,
             candidate_member_cosines,
             excluded_unprobed_scores=excluded_unprobed_scores,
+            cell_cross_dots=cell_cross_dots,
         )
 
     def _docs_for_cells(self, cell_ids: np.ndarray) -> np.ndarray:

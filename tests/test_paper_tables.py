@@ -21,6 +21,7 @@ from benchmarks.paper_tables import (  # noqa: E402
     PROTOCOL_CELLS,
     PROTOCOL_ROWS,
     WEIGHT_ROWS,
+    build_compact_tables,
     build_scores_to_evidence_tables,
     build_tables,
     calibration_table,
@@ -329,6 +330,30 @@ class TestEvidencePaperTables:
         assert "Same" not in tables["table19"]
         for name, table in tables.items():
             assert len({line.count("|") for line in table.splitlines()}) == 1, name
+        compact = build_compact_tables(
+            results,
+            per_query,
+            hybrid,
+            hybrid,
+            hybrid,
+            protocol,
+            per_query,
+            ceilings,
+        )
+        assert set(compact) == {
+            "table1",
+            "table2",
+            "table3",
+            "table4",
+            "table5",
+            "table6",
+            "tableA1",
+            "tableA2",
+            "tableA3",
+            "tableA4",
+        }
+        assert "Remark 3.2" in compact["table1"]
+        assert "IVF (Prop. 3.4)" in compact["tableA3"]
         result["identity"] = "id"
         with pytest.raises(ValueError, match="text identity"):
             build_scores_to_evidence_tables(

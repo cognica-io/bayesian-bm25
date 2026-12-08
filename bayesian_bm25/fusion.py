@@ -171,7 +171,7 @@ def effective_signal_count(
     n_signals: int,
     correlation: float | np.ndarray,
 ) -> float:
-    """Effective number of signals under correlated evidence (Theorem 5.8).
+    """Effective number of signals under correlated evidence (Theorem 4.2).
 
     For ``n`` equally strong signals whose evidence logits are jointly
     Gaussian given relevance, exact fusion multiplies the mean evidence
@@ -224,7 +224,7 @@ def confidence_exponent(
     n_signals: int,
     correlation: float | np.ndarray,
 ) -> float:
-    """Confidence exponent ``rho`` implied by a correlation (Theorem 5.8).
+    """Confidence exponent ``rho`` implied by a correlation (Theorem 4.2).
 
     The log-odds conjunction scales the mean evidence by ``n ** rho``.
     That is exact when ``n ** rho`` equals the effective number of
@@ -280,7 +280,7 @@ def gaussian_evidence_weights(
     strengths: np.ndarray,
     correlation: float | np.ndarray,
 ) -> np.ndarray:
-    """Exact fusion weights for correlated Gaussian evidence (Theorem 5.8).
+    """Exact fusion weights for correlated Gaussian evidence (Theorem 4.2).
 
     If the evidence logits ``e_i`` are each a valid log-likelihood ratio
     and are jointly Gaussian given relevance with standard deviations
@@ -300,7 +300,7 @@ def gaussian_evidence_weights(
     strengths : array of shape (n,)
         Standard deviations ``tau_i`` of the evidence logits given
         relevance.  For a log-linear calibration with dimensionless
-        slope ``kappa_i`` (Definition 3.12), ``tau_i = kappa_i``.
+        slope ``kappa_i`` (Section 2.4), ``tau_i = kappa_i``.
     correlation : float or array of shape (n, n)
         Pairwise correlation shared by all pairs, or the full
         correlation matrix ``Omega``.
@@ -335,7 +335,7 @@ def evidence_correlation(evidence: np.ndarray) -> np.ndarray:
     ----------
     evidence : array of shape (m, n)
         Evidence logits of ``m`` documents under ``n`` signals.  The
-        correlation that enters Theorem 5.8 is the one among
+        correlation that enters Theorem 4.2 is the one among
         non-relevant documents, so a uniform sample of the corpus is the
         right input; no relevance labels are needed.
 
@@ -448,10 +448,10 @@ def log_odds_fusion(
 
     with ``w_i = 1/n`` when no weights are given.  ``alpha = 1`` with
     uniform weights is the plain sum of evidence, the Bayes rule for
-    conditionally independent signals (Theorem 5.13); ``alpha = 0`` is
+    conditionally independent signals (Theorem 4.3); ``alpha = 0`` is
     the log-odds mean, a normalized Logarithmic Opinion Pool
-    (Theorem 5.6).  :func:`confidence_exponent` gives the exponent
-    implied by a measured correlation between signals (Theorem 5.8).
+    (Proposition 4.1).  :func:`confidence_exponent` gives the exponent
+    implied by a measured correlation between signals (Theorem 4.2).
 
     Unlike :func:`log_odds_conjunction`, neither the inputs nor the
     output pass through a probability, so nothing is clamped or rounded

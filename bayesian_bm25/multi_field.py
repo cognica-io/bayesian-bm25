@@ -66,6 +66,7 @@ class MultiFieldScorer:
         expected_relevant: float | None = None,
         kappa: float | None = None,
         ceiling: float | None = None,
+        field_ceilings: dict[str, float] | None = None,
         calibration_context: CalibrationContext | None = None,
     ) -> None:
         if not fields:
@@ -104,12 +105,24 @@ class MultiFieldScorer:
         self._method = method
         if calibration not in ("corpus", "query"):
             raise ValueError("calibration must be 'corpus' or 'query'")
-        if calibration == "corpus" and ceiling != 1.0:
-            raise ValueError("ceiling requires calibration='query'")
+        if calibration == "corpus" and (ceiling != 1.0 or field_ceilings is not None):
+            raise ValueError("ceiling and field_ceilings require calibration='query'")
         self._calibration = calibration
         self._expected_relevant = expected_relevant
         self._kappa = kappa
         self._ceiling = ceiling
+        if field_ceilings is None:
+            self._field_ceilings = {f: 1.0 for f in fields}
+        else:
+            unknown = set(field_ceilings) - set(fields)
+            if unknown:
+                raise ValueError(f"field_ceilings contains unknown fields {sorted(unknown)}")
+            self._field_ceilings = {}
+            for f in fields:
+                fc = float(field_ceilings.get(f, 1.0))
+                if not np.isfinite(fc) or not (0.0 < fc <= 1.0):
+                    raise ValueError(f"field_ceilings[{f!r}] must be finite and in (0, 1]")
+                self._field_ceilings[f] = fc
 
         # Resolve field weights
         if field_weights is None:
@@ -250,7 +263,10 @@ class MultiFieldScorer:
             scorer = self._scorers[field]
             scores = scorer._raw_scores(query_tokens)
             calibration = scorer._calibration_from_scores(
-                scores, expected_relevant=count, kappa=slope, ceiling=1.0,
+                scores,
+                expected_relevant=count,
+                kappa=slope,
+                ceiling=self._field_ceilings[field],
             )
             columns.append(calibration.evidence(scores))
         evidence_matrix = np.column_stack(columns)

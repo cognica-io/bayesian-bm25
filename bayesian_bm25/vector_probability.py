@@ -158,7 +158,7 @@ def _silverman_bandwidth(
     distances: np.ndarray,
     weights: np.ndarray | None = None,
 ) -> float:
-    """Weighted Silverman bandwidth (Definition 4.8 of "From Scores to Evidence").
+    """Weighted Silverman bandwidth (Section 3.2 of "From Scores to Evidence").
 
         h = (4 / (3 n)) ** (1/5) * sigma_w
 
@@ -1031,7 +1031,7 @@ class VectorProbabilityTransform:
         weight_temperature : float or None
             Explicit softmax sharpening temperature for external weights.
             None preserves the supplied weights. Sharpening can reduce
-            support and worsen calibration (Section 6.5).
+            support and worsen calibration (Section 5.2).
 
         Returns
         -------
@@ -1279,9 +1279,9 @@ def knn_density_prior(
         prior = sigmoid(gamma * (kth_distance / global_median_kth - 1))
 
     A larger k-th-neighbor distance denotes a sparser neighborhood and
-    receives a prior above 1/2, as in Section 4.7 of "From Scores to
-    Evidence". This is a geometric weighting heuristic, not an identified
-    relevance probability.
+    receives a prior above 1/2 (Section 3.4 of "From Scores to Evidence").
+    This is a geometric weighting heuristic, not an identified relevance
+    probability.
 
     Parameters
     ----------

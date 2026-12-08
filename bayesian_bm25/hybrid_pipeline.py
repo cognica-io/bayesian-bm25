@@ -6,22 +6,25 @@
 
 """High-level multi-signal hybrid evidence fusion pipeline.
 
-Brings together Sections 3, 4.8, 5, and 8 of "From Scores to Evidence" in
-one cohesive entry point for 2 or more retrieval signals (Corollary 5.14):
+Brings together Sections 2, 3.5, 4, and 6.2 of "From Scores to Evidence" in
+one cohesive entry point for 2 or more retrieval signals:
 
 1. Lexical calibration via :func:`calibrate_query` where unmatched
-   documents (score 0) always carry finite non-match evidence (Remark 3.10);
-2. Dense calibration in tail units via :func:`tail_scale` (Section 4.8) or
-   bulk dispersion units;
+   documents (score 0) always carry finite non-match evidence (Section 2.3);
+2. Dense calibration in tail units via :func:`tail_scale` (Section 3.5) or
+   bulk dispersion units, with optional pre-fusion eliteness ceilings
+   (Remark 2.15);
 3. Optional arbitrary additional signals (e.g. calibrated neural reranker
    or recency/metadata evidence);
 4. Explicit source-prior removal (:func:`posterior_to_evidence`), followed
-   by additive (:func:`fuse_evidence`), pooled (:func:`log_odds_fusion`), or
-   correlation-aware Gaussian evidence fusion (Theorem 5.8) whose signal
-   correlation is estimated on a uniform sample of the full corpus rather
-   than the candidate union pool (Section 5.3, Section 6.4);
-5. Optional post-fusion count + ceiling calibration (:func:`calibrate_count`)
-   and application-layer answerability gating (:func:`apply_answerability_gate`).
+   by additive (:func:`fuse_evidence`, Theorem 4.3), pooled
+   (:func:`log_odds_fusion`, Proposition 4.1), or correlation-aware Gaussian
+   evidence fusion (Theorem 4.2) whose signal correlation is estimated on a
+   uniform sample of the full corpus rather than the candidate union pool
+   (Section 4.2, Section 5.3);
+5. Optional post-fusion count + ceiling calibration (:func:`calibrate_count`,
+   Corollary 2.12, Section 4.3) and application-layer answerability gating
+   (:func:`apply_answerability_gate`, Remark 2.7, Section 6.2).
 
 Ranking scores, posterior log-odds, and probabilities are returned as
 separate fields so strong candidates never suffer saturation ties.
@@ -84,34 +87,44 @@ class HybridEvidencePipeline:
         Default expected relevant count ``R_q`` over the reference
         population.
     ceiling : float
-        Default relevance ceiling ``omega in (0, 1]`` applied after fusion
-        when ``post_fusion_consistency=True``.
+        Default post-fusion relevance ceiling ``omega in (0, 1]`` (incomplete
+        judgment / PU reading of Remark 2.15) applied after fusion when
+        ``post_fusion_consistency=True``.
+    lexical_ceiling : float
+        Optional pre-fusion eliteness ceiling in ``(0, 1]`` applied to the
+        lexical channel before fusion (Remark 2.15), capping lexical LLR at
+        ``logit(lexical_ceiling) - logit(pi_q)`` so a single lexical outlier
+        cannot dominate other signals. Defaults to ``1.0`` (uncapped).
+    dense_ceiling : float
+        Optional pre-fusion eliteness ceiling in ``(0, 1]`` applied to the
+        dense channel before fusion (Remark 2.15). Defaults to ``1.0``.
     fusion : str
         How prior-free evidence logits are combined:
 
         - ``"pooled"`` (default): confidence-scaled Logarithmic Opinion
-          Pool (Section 5.3) with exponent ``alpha`` (fixed or derived from
-          corpus correlation via Theorem 5.8);
+          Pool (Section 4.1) with exponent ``alpha`` (fixed or derived from
+          corpus correlation via Theorem 4.2);
         - ``"additive"``: unit-weight addition of prior-free evidence with
-          the target prior included once (Theorem 5.13);
+          the target prior included once (Theorem 4.3);
         - ``"gaussian"``: signed correlation-aware linear weights
-          ``v = T^-1 Omega^-1 tau`` (Theorem 5.8).
+          ``v = T^-1 Omega^-1 tau`` (Theorem 4.2).
     alpha : float or str
         Confidence exponent for ``fusion="pooled"``. ``"auto"`` uses 0.5;
         ``"correlation"`` estimates pairwise correlation on a uniform corpus
         sample and computes :func:`confidence_exponent`.
     post_fusion_consistency : bool
         When True (default), re-solve one intercept (and apply ``ceiling``)
-        over the reference population after fusion (Section 5.3, Corollary 3.24).
+        over the reference population after fusion (Section 4.3, Corollary 2.12).
     dense_unit : str
         Dense score unit for :meth:`fuse_lexical_dense`: ``"tail"``
-        (mean excess via :func:`tail_scale`, Section 4.8) or ``"bulk"``
+        (mean excess via :func:`tail_scale`, Section 3.5) or ``"bulk"``
         (standard deviation across the corpus).
     tail_depth : int
         Number of top dense scores used to compute ``tail_scale`` (default 100).
     prior_provider : QueryPriorProvider or None
-        Optional application-layer provider supplying per-query counts,
-        slopes, ceilings, and answerability probabilities (Section 8).
+        Optional application-layer provider supplying per-query counts or
+        prevalences, slopes, ceilings, and answerability probabilities
+        (Section 6.2).
     """
 
     def __init__(
@@ -119,6 +132,8 @@ class HybridEvidencePipeline:
         *,
         expected_relevant: float = 1.0,
         ceiling: float = 1.0,
+        lexical_ceiling: float = 1.0,
+        dense_ceiling: float = 1.0,
         fusion: str = "pooled",
         alpha: float | str = "correlation",
         post_fusion_consistency: bool = True,
@@ -130,6 +145,10 @@ class HybridEvidencePipeline:
             raise ValueError("expected_relevant must be positive and finite")
         if not math.isfinite(ceiling) or not (0.0 < ceiling <= 1.0):
             raise ValueError("ceiling must be finite and in (0, 1]")
+        if not math.isfinite(lexical_ceiling) or not (0.0 < lexical_ceiling <= 1.0):
+            raise ValueError("lexical_ceiling must be finite and in (0, 1]")
+        if not math.isfinite(dense_ceiling) or not (0.0 < dense_ceiling <= 1.0):
+            raise ValueError("dense_ceiling must be finite and in (0, 1]")
         if fusion not in _VALID_FUSION_MODES:
             raise ValueError(f"fusion must be one of {_VALID_FUSION_MODES}, got {fusion!r}")
         if dense_unit not in _VALID_DENSE_UNITS:
@@ -143,6 +162,8 @@ class HybridEvidencePipeline:
 
         self.expected_relevant = float(expected_relevant)
         self.ceiling = float(ceiling)
+        self.lexical_ceiling = float(lexical_ceiling)
+        self.dense_ceiling = float(dense_ceiling)
         self.fusion = fusion
         self.alpha = alpha
         self.post_fusion_consistency = bool(post_fusion_consistency)
@@ -212,7 +233,10 @@ class HybridEvidencePipeline:
         gamma_q = 1.0
         base_context = context
         if self.prior_provider is not None and query is not None:
-            qp = self.prior_provider.prior_for_query(query, population_size=pop_size)
+            qp = self.prior_provider.prior_for_query(
+                query, population_size=pop_size,
+            ).resolve_for_population(pop_size)
+            assert qp.expected_relevant is not None
             r_q = qp.expected_relevant
             gamma_q = qp.answerable_probability
             if qp.ceiling is not None:
@@ -289,7 +313,7 @@ class HybridEvidencePipeline:
                 dtype=np.float64,
             )
         else:
-            # Pooled Log-OP (Section 5.3).
+            # Pooled Log-OP (Section 4.1).
             if self.alpha == "correlation":
                 if corr_matrix is not None:
                     try:
@@ -379,6 +403,8 @@ class HybridEvidencePipeline:
         extra_source_priors: Mapping[str, float] | None = None,
         lexical_kappa: float = 1.0,
         dense_kappa: float = 1.0,
+        lexical_ceiling: float | None = None,
+        dense_ceiling: float | None = None,
         expected_relevant: float | None = None,
         ceiling: float | None = None,
         answerable_probability: float | None = None,
@@ -393,8 +419,10 @@ class HybridEvidencePipeline:
         """Calibrate BM25 + dense similarities (plus optional extra signals) and fuse.
 
         Unmatched BM25 documents (score 0) always receive their consistent
-        non-match evidence (Remark 3.10). Dense similarities default to tail
-        units via :func:`tail_scale` (Section 4.8).
+        non-match evidence (Section 2.3). Dense similarities default to tail
+        units via :func:`tail_scale` (Section 3.5). Optional ``lexical_ceiling``
+        and ``dense_ceiling`` apply pre-fusion eliteness saturation per channel
+        (Remark 2.15), independently of the post-fusion ``ceiling``.
 
         Returns ``(result, lexical_calibration, dense_calibration)``.
         """
@@ -406,15 +434,21 @@ class HybridEvidencePipeline:
         pop_size = float(lex.size)
         r_q = self.expected_relevant if expected_relevant is None else float(expected_relevant)
         if self.prior_provider is not None and query is not None and expected_relevant is None:
-            r_q = self.prior_provider.prior_for_query(
+            qp = self.prior_provider.prior_for_query(
                 query, population_size=pop_size,
-            ).expected_relevant
+            ).resolve_for_population(pop_size)
+            assert qp.expected_relevant is not None
+            r_q = qp.expected_relevant
+
+        lex_cap = self.lexical_ceiling if lexical_ceiling is None else float(lexical_ceiling)
+        den_cap = self.dense_ceiling if dense_ceiling is None else float(dense_ceiling)
 
         matched = lex > 0.0
         lex_cal = calibrate_query(
             lex,
             kappa=lexical_kappa,
             expected_relevant=r_q,
+            ceiling=lex_cap,
             match_mask=matched if np.any(matched) else None,
             fallback_scale=fallback_lexical_scale if fallback_lexical_scale is not None else 1.0,
         )
@@ -434,6 +468,7 @@ class HybridEvidencePipeline:
             den,
             kappa=dense_kappa,
             expected_relevant=r_q,
+            ceiling=den_cap,
             scale=d_scale,
             fallback_scale=fallback_dense_scale if fallback_dense_scale is not None else 1.0,
         )

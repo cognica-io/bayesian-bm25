@@ -6,12 +6,12 @@
 
 """Count-constrained posteriors with a relevance ceiling.
 
-Section 3.9 of "From Scores to Evidence" separates the expected relevant
-count from the ceiling on each posterior. For pre-offset logits ``g``,
-the model is ``P = ceiling * sigmoid(g - offset)``. The offset is solved
-at the latent count ``expected_relevant / ceiling`` on the same reference
-population. This enforces a supplied total; calibration against actual
-relevance still requires appropriate assumptions or judgments.
+Section 2.5 of "From Scores to Evidence" (Definition 2.11, Corollary 2.12)
+separates the expected relevant count from the ceiling on each posterior.
+For pre-offset logits ``g``, the model is ``P = ceiling * sigmoid(g - offset)``.
+The offset is solved at the latent count ``expected_relevant / ceiling`` on
+the same reference population. This enforces a supplied total; calibration
+against actual relevance still requires appropriate assumptions or judgments.
 """
 
 from __future__ import annotations
@@ -22,7 +22,13 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from bayesian_bm25.calibration_context import CalibrationContext
-from bayesian_bm25.consistency import _as_population, dilute_offset, solve_offset
+from bayesian_bm25.consistency import (
+    _as_population,
+    dilute_offset,
+    occupation_variance,
+    offset_sensitivity,
+    solve_offset,
+)
 from bayesian_bm25.probability import sigmoid
 
 
@@ -61,6 +67,7 @@ class CountCalibration:
     population_size: float
     ceiling: float = 1.0
     context: CalibrationContext = field(default_factory=CalibrationContext)
+    occupation_variance: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.context, CalibrationContext):
@@ -78,6 +85,10 @@ class CountCalibration:
                 "expected_relevant must lie strictly between 0 and "
                 "ceiling * population_size"
             )
+        if self.occupation_variance is not None and (
+            not math.isfinite(self.occupation_variance) or self.occupation_variance < 0.0
+        ):
+            raise ValueError("occupation_variance must be finite and non-negative")
 
     @property
     def prevalence(self) -> float:
@@ -90,6 +101,30 @@ class CountCalibration:
         return math.log(self.expected_relevant) - math.log(
             self.population_size - self.expected_relevant
         )
+
+    def d_offset_d_count(self, *, variance_floor_ratio: float = 0.0) -> float:
+        """Implicit derivative ``dc_q / dR_q = -1 / (ceiling * V_q)`` (Remark 2.6)."""
+        if self.occupation_variance is None:
+            raise RuntimeError("occupation_variance was not recorded for this calibration")
+        dc_dr, _ = offset_sensitivity(
+            self.occupation_variance,
+            self.expected_relevant,
+            ceiling=self.ceiling,
+            variance_floor_ratio=variance_floor_ratio,
+        )
+        return dc_dr
+
+    def d_offset_d_log_count(self, *, variance_floor_ratio: float = 0.0) -> float:
+        """Implicit derivative ``dc_q / d(log R_q) = -R_q / (ceiling * V_q)`` (Remark 2.6)."""
+        if self.occupation_variance is None:
+            raise RuntimeError("occupation_variance was not recorded for this calibration")
+        _, dc_dlogr = offset_sensitivity(
+            self.occupation_variance,
+            self.expected_relevant,
+            ceiling=self.ceiling,
+            variance_floor_ratio=variance_floor_ratio,
+        )
+        return dc_dlogr
 
     def ranking_score(self, logits: np.ndarray | float) -> np.ndarray | float:
         """Latent log-odds ``g - offset``; retain this value for ranking."""
@@ -132,7 +167,7 @@ def calibrate_count(
     intercept: str = "exact",
     context: CalibrationContext | None = None,
 ) -> CountCalibration:
-    """Solve a count-constrained ceiling model (Corollary 3.24).
+    """Solve a count-constrained ceiling model (Corollary 2.12).
 
     ``weights`` represent population multiplicities or sampling weights,
     not relevance weights. The count must refer to this same population.
@@ -155,8 +190,16 @@ def calibrate_count(
         context,
     )
     latent_count = model.expected_relevant / model.ceiling
-    solver = solve_offset if intercept == "exact" else dilute_offset
-    offset = solver(g, latent_count, weights=w)
+    if intercept == "exact":
+        offset, occ_var = solve_offset(g, latent_count, weights=w, return_variance=True)
+    else:
+        offset = dilute_offset(g, latent_count, weights=w)
+        occ_var = occupation_variance(g, offset, weights=w)
     return CountCalibration(
-        offset, model.expected_relevant, population_size, model.ceiling, model.context,
+        offset,
+        model.expected_relevant,
+        population_size,
+        model.ceiling,
+        model.context,
+        occupation_variance=occ_var,
     )

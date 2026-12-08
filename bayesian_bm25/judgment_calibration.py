@@ -6,24 +6,24 @@
 
 """Judgment-based estimation of relevance ceilings and slopes.
 
-Implements Sections 3.8, 3.9, Remark 3.27, and Section 6.8 of "From Scores
+Implements Sections 2.4-2.5, Remark 2.15, and Section 5.4 of "From Scores
 to Evidence":
 
 * :func:`select_judgment_strata` draws without-replacement samples from
   high-, mid-, and low-probability strata under the baseline count model;
 * :func:`estimate_ceiling_from_judgments` computes the exact observed
-  relevant fraction among sure documents (Remark 3.27) with its
+  relevant fraction among sure documents (Remark 2.15) with its
   ``1 / (2 * sqrt(n))`` standard-error bound and explicit handling of empty
   or zero-relevance strata;
 * :func:`fit_ceiling_and_slope` fits ``(ceiling, slope)`` by maximum
   likelihood under per-query count constraints ``sum sigmoid = R_q / omega``;
 * :func:`fit_standardized_slopes` fits dimensionless per-signal slopes
-  ``kappa`` with per-query intercepts profiled out (Proposition 3.22),
+  ``kappa`` with per-query intercepts profiled out (Section 2.4),
   using exact Schur-complement Newton steps in pure NumPy.
 
 The estimated constants target the relevance definition of the supplied
 judgments (typically ``judged_relevance``). Neither the scores nor the
-count constraint alone can identify them (Propositions 3.13 and 3.26).
+count constraint alone can identify them (Propositions 2.9 and 2.14).
 """
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ def select_judgment_strata(
     """Sample document indices from probability strata without replacement.
 
     With the default ``thresholds=(0.9, 0.3, 0.03)`` and ``per_stratum=30``,
-    this reproduces the Section 6.8 judgment budgets: 30 sure documents
+    this reproduces the Section 5.4 judgment budgets: 30 sure documents
     (``p >= 0.9``) and 90 stratified documents across ``[0.9, 1]``,
     ``[0.3, 0.9)``, and ``[0.03, 0.3)``.  When a stratum has fewer than
     ``per_stratum`` available documents, every available document in that
@@ -143,7 +143,7 @@ def estimate_ceiling_from_judgments(
     sure_threshold: float = 0.9,
     context: CalibrationContext | None = None,
 ) -> JudgmentCalibrationResult:
-    """Estimate the relevance ceiling from judged sure documents (Remark 3.27).
+    """Estimate the relevance ceiling from judged sure documents (Remark 2.15).
 
     Returns the exact observed relevant fraction among judged documents whose
     baseline posterior meets ``sure_threshold`` (or matches ``sure_mask``),
@@ -244,7 +244,7 @@ def fit_ceiling_and_slope(
 ) -> JudgmentCalibrationResult:
     """Fit ``(ceiling, slope)`` by maximum likelihood under count constraints.
 
-    Implements Section 3.9 and Section 6.8: for each candidate pair
+    Implements Section 2.5 and Section 5.4: for each candidate pair
     ``(omega, kappa)`` in the grid, solves the per-query count constraint
     ``sum_d w_d * sigmoid(kappa * e_d - c_q) = R_q / omega`` over the full
     reference population of every judged query, then selects the pair that
@@ -264,7 +264,7 @@ def fit_ceiling_and_slope(
         Supplied expected relevant count ``R_q`` per query.
     ceilings, slopes : sequence of float or None
         Candidate grid values. Defaults to the 12 ceilings and 13 slopes
-        from Section 6.8.
+        from Section 5.4.
     weights : sequence of array or None
         Optional population multiplicity weights per query.
     mode : str
@@ -429,7 +429,7 @@ def fit_standardized_slopes(
     Maximizes the binary cross-entropy likelihood of
     ``logit P(R=1 | z) = sum_j kappa_j * z_j - c_q`` where each query's
     intercept ``c_q`` satisfies the exact count constraint with its observed
-    relevant count (Proposition 3.22).
+    relevant count (Section 2.4).
 
     Uses pure-NumPy damped Newton steps on the exact Schur-complement Hessian
     of the profiled convex objective (no SciPy dependency).

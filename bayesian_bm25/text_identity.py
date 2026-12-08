@@ -6,8 +6,8 @@
 
 """Text-based document identity, deduplication, and near-duplicate checks.
 
-Implements Section 6.1 and Remark 4.12 of "From Scores to Evidence", and
-adds a token-shingle near-duplicate diagnostic addressing Section 6.10 #8:
+Implements Section 5.1 and Section 3.2 of "From Scores to Evidence", and
+adds a token-shingle near-duplicate diagnostic addressing Section 5.5:
 
 * :func:`deduplicate_corpus` merges documents sharing an exact
   ``(title, body)`` pair into canonical representatives while preserving
@@ -47,7 +47,7 @@ def deduplicate_corpus(
     bodies: Sequence[str],
     titles: Sequence[str] | None = None,
 ) -> CanonicalCorpus:
-    """Merge documents with identical ``(title, body)`` text (Section 6.1).
+    """Merge documents with identical ``(title, body)`` text (Section 5.1).
 
     Matching on ``(title, body)`` rather than body alone prevents merging
     distinct papers that share a boilerplate abstract notice (such as on
@@ -120,8 +120,8 @@ def exclude_query_copies(
     """Return corpus positions whose ID or exact body text matches the query.
 
     Excluding query copies before retrieval and calibration prevents exact
-    duplicates from distorting ranking metrics (Section 6.3) or collapsing
-    gap-detection KDE weights onto a zero-distance spike (Remark 4.12).
+    duplicates from distorting ranking metrics (Section 5.1) or collapsing
+    gap-detection KDE weights onto a zero-distance spike (Section 3.2).
     """
     if len(corpus_ids) != len(corpus_bodies):
         raise ValueError("corpus_ids and corpus_bodies must have the same length")
@@ -156,7 +156,7 @@ def find_near_duplicates(
 ) -> list[tuple[int, int, float]]:
     """Detect near-duplicate text pairs by word-shingle Jaccard similarity.
 
-    Addresses Section 6.10 #8 by identifying document pairs that differ by
+    Addresses Section 5.5 by identifying document pairs that differ by
     minor formatting or a few characters and thus remain distinct under
     exact-text identity. Uses an inverted shingle posting index so only
     pairs sharing at least one shingle are compared.

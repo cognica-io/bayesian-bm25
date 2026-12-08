@@ -7,22 +7,26 @@
 """Marginal consistency of a calibrated posterior (the count constraint).
 
 A posterior over a reference population must average to the prior
-(Lemma 2.8 of "From Scores to Evidence").  For a
+(Lemma 2.1 of "From Scores to Evidence").  For a
 log-odds model ``logit P_d = g_d - c`` this pins the offset ``c``: it is
 the unique root of
 
     sum_d w_d * sigmoid(g_d - c) = R,
 
 where ``R`` is the expected number of relevant documents in the
-population (Theorem 3.7).  The left side is strictly decreasing in
+population (Theorem 2.4).  The left side is strictly decreasing in
 ``c``, so the root exists and is unique whenever ``0 < R < sum_d w_d``.
 
 The same one-dimensional problem restores calibration in the large after
-any pooling of evidence (post-fusion consistency, Section 5.3).
+any pooling of evidence (post-fusion consistency, Section 4.3).
+Implicit differentiation (Remark 2.6, Equation 2.5) supplies the exact
+sensitivity of ``c`` to ``R`` directly from the occupation-number
+variance ``V_q = sum_d w_d * q_d * (1 - q_d)`` computed at the final
+Newton step.
 
 All functions are numpy-only and work on log-odds, so that no
 probability is ever rounded to 0 or 1 before the root is found
-(Remark 3.19).
+(Theorem 2.10).
 """
 
 from __future__ import annotations
@@ -108,13 +112,75 @@ def expected_count(
     return float(np.sum(p)) if w is None else float(np.sum(w * p))
 
 
+def occupation_variance(
+    log_odds: np.ndarray | float,
+    offset: float = 0.0,
+    *,
+    weights: np.ndarray | None = None,
+) -> float:
+    """Occupation-number variance ``V_q = sum_d w_d * q_d * (1 - q_d)`` (Remark 2.6).
+
+    In the Fermi-Dirac reading of the count constraint, ``V_q`` is the
+    negative derivative ``-dF/dc`` at the converged offset ``c``. It
+    governs the exact implicit derivative ``dc/dR = -1 / (ceiling * V_q)``
+    (Equation 2.5).
+    """
+    g, w, _ = _as_population(log_odds, weights)
+    q = np.asarray(sigmoid(g - float(offset)), dtype=np.float64)
+    var = q * (1.0 - q)
+    return float(np.sum(var)) if w is None else float(np.sum(w * var))
+
+
+def offset_sensitivity(
+    variance: float,
+    expected_relevant: float,
+    *,
+    ceiling: float = 1.0,
+    variance_floor_ratio: float = 0.0,
+) -> tuple[float, float]:
+    """Implicit derivatives ``(dc/dR, dc/d log R)`` from occupation variance (Eq. 2.5).
+
+    Implements Remark 2.6 of "From Scores to Evidence":
+
+        dc / dR       = -1 / (ceiling * V_eff)
+        dc / d(log R) = -R / (ceiling * V_eff)
+
+    where ``V_eff = max(V_q, variance_floor_ratio * (R / ceiling))``.
+    Setting a positive ``variance_floor_ratio`` (for example, ``0.05``)
+    caps ``|dc / d(log R)| <= 1 / variance_floor_ratio`` when a sharp
+    score gap drives ``V_q -> 0+``, stabilizing gradient-based learning
+    of ``R_q`` by an upstream model.
+    """
+    v = float(variance)
+    r = float(expected_relevant)
+    w = float(ceiling)
+    floor_ratio = float(variance_floor_ratio)
+    if not math.isfinite(v) or v < 0.0:
+        raise ValueError(f"variance must be finite and non-negative, got {variance}")
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(
+            f"expected_relevant must be positive and finite, got {expected_relevant}"
+        )
+    if not math.isfinite(w) or not (0.0 < w <= 1.0):
+        raise ValueError(f"ceiling must be finite and in (0, 1], got {ceiling}")
+    if not math.isfinite(floor_ratio) or floor_ratio < 0.0:
+        raise ValueError(
+            f"variance_floor_ratio must be finite and non-negative, got {variance_floor_ratio}"
+        )
+
+    effective_v = max(v, floor_ratio * (r / w))
+    if effective_v <= 0.0:
+        return -math.inf, -math.inf
+    return -1.0 / (w * effective_v), -r / (w * effective_v)
+
+
 def dilute_offset(
     log_odds: np.ndarray | float,
     expected_relevant: float,
     *,
     weights: np.ndarray | None = None,
 ) -> float:
-    """Offset in the dilute limit (Corollary 3.8).
+    """Offset in the dilute limit (Corollary 2.5).
 
     When no posterior is large, ``sigmoid(x)`` is close to ``exp(x)`` and
     the count constraint reduces to
@@ -155,8 +221,9 @@ def solve_offset(
     weights: np.ndarray | None = None,
     tolerance: float = 1e-10,
     max_iterations: int = 200,
-) -> float:
-    """Solve the count constraint for the offset (Theorem 3.7).
+    return_variance: bool = False,
+) -> float | tuple[float, float]:
+    """Solve the count constraint for the offset (Theorem 2.4).
 
     Finds the unique ``c`` with
 
@@ -189,12 +256,16 @@ def solve_offset(
         error of the count.
     max_iterations : int
         Maximum number of safeguarded Newton iterations.
+    return_variance : bool
+        When True, return ``(offset, occupation_variance)`` directly from
+        the converged Newton state (Remark 2.6, Equation 2.5) without an
+        extra pass over the population.
 
     Returns
     -------
-    float
-        The offset ``c``.  The calibrated posterior log-odds are
-        ``g_d - c``.
+    float or tuple of (float, float)
+        The offset ``c`` (or ``(c, V_q)`` when ``return_variance=True``).
+        The calibrated posterior log-odds are ``g_d - c``.
     """
     g, w, total = _as_population(log_odds, weights)
     r = float(expected_relevant)
@@ -213,6 +284,8 @@ def solve_offset(
     hi = min(hi, _log_sum_exp(g, w) - log_r)
     if hi <= lo:
         # Every document carries the same log-odds: the bracket is a point.
+        if return_variance:
+            return lo, r * (1.0 - r / total)
         return lo
 
     c = hi
@@ -235,7 +308,7 @@ def solve_offset(
 
         residual = math.log(count) - log_r
         if abs(residual) <= tolerance:
-            return c
+            return (c, slope) if return_variance else c
 
         if residual > 0.0:
             lo = c
@@ -251,6 +324,11 @@ def solve_offset(
 
         if hi - lo <= 4.0 * np.finfo(np.float64).eps * max(1.0, abs(c_next)):
             # The bracket has collapsed to floating-point resolution.
+            if return_variance:
+                p_end = np.asarray(sigmoid(g - c_next), dtype=np.float64)
+                var_end = p_end * (1.0 - p_end)
+                v_end = float(np.sum(var_end)) if w is None else float(np.sum(w * var_end))
+                return c_next, v_end
             return c_next
         c = c_next
 

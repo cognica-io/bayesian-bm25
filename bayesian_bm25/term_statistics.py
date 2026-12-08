@@ -6,7 +6,7 @@
 
 """Per-term index statistics for O(|q|) factorized lexical calibration.
 
-Implements Section 3.3 (level 3) and Section 3.4 of "From Scores to
+Implements the factorized CGF approximation of Section 2.3 of "From Scores to
 Evidence". Storing per-term document frequency, first and second moments,
 and a compact posting-weight summary at index time allows computing both
 the factorized dispersion ``sigma_q`` and the dilute cumulant generating
@@ -15,7 +15,7 @@ function
     psi_q(alpha) = sum_{t in q} log(1 - p_t + p_t * E[exp(alpha * w_t) | t in d])
 
 in ``O(|q|)`` time before any posting list is scanned, supplying immediate
-WAND and Block-Max WAND pruning bounds (Theorem 3.20). Because positively
+WAND and Block-Max WAND pruning bounds (Theorem 2.10). Because positively
 associated query terms make the factorized CGF a lower bound on the exact
 CGF (Esary et al., 1967), the resulting offset is a fast approximation that
 errs toward overconfidence and should be validated when exact probabilities
@@ -203,7 +203,7 @@ class TermIndexStatistics:
         slope: float,
         term_counts: Sequence[float] | np.ndarray | None = None,
     ) -> float:
-        """Factorized cumulant generating function ``psi_q(slope)`` (Section 3.3)."""
+        """Factorized cumulant generating function ``psi_q(slope)`` (Section 2.3)."""
         if not math.isfinite(slope) or slope < 0.0:
             raise ValueError("slope must be finite and non-negative")
         tids = np.asarray(term_ids, dtype=np.int64).ravel()
