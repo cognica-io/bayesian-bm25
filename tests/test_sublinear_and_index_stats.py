@@ -89,6 +89,20 @@ class TestTailSampleAndFactorizedCalibration:
 
 
 class TestScorerSubLinearAndPrunedRetrieval:
+    @pytest.mark.parametrize("k", [4, 9, 32])
+    def test_sparse_hits_fill_from_lowest_unmatched_ids(self, k: int) -> None:
+        # Tied hits straddle the prefix used for zero-score padding.
+        corpus = [["needle"] if i in (0, 2, 17) else ["other"] for i in range(32)]
+        scorer = BayesianBM25Scorer(calibration="query", intercept_method="factorized")
+        scorer.index(corpus, show_progress=False)
+        expected_docs, expected_probs = scorer.retrieve([["needle"]], k=k, show_progress=False)
+        docs, probs, _ = scorer.retrieve_pruned(["needle"], k=k, block_size=4)
+
+        expected_order = [0, 2, 17] + [i for i in range(32) if i not in (0, 2, 17)]
+        np.testing.assert_array_equal(docs, expected_order[:k])
+        np.testing.assert_array_equal(docs, expected_docs[0])
+        np.testing.assert_allclose(probs, expected_probs[0], rtol=1e-12)
+
     def test_intercept_methods_and_exact_bmw_pruned_retrieval(self) -> None:
         corpus = _make_synthetic_corpus(n_docs=400, vocab_size=180, seed=11)
         exact_scorer = BayesianBM25Scorer(
