@@ -963,10 +963,13 @@ class BayesianBM25Scorer:
         # Pad with lowest-ID non-matching docs if fewer than k docs matched.
         if top_docs.size < depth:
             need = depth - top_docs.size
-            matched_set = set(top_docs.tolist())
-            pad_docs = [d for d in range(self.num_docs) if d not in matched_set][:need]
-            top_docs = np.concatenate([top_docs, np.array(pad_docs, dtype=np.int64)])
-            top_scores = np.concatenate([top_scores, np.zeros(len(pad_docs), dtype=np.float64)])
+            # At most depth - need matches can occur in the first depth IDs,
+            # so this prefix always contains enough non-matches to pad the result.
+            available = np.ones(depth, dtype=bool)
+            available[top_docs[top_docs < depth]] = False
+            pad_docs = np.flatnonzero(available)[:need]
+            top_docs = np.concatenate([top_docs, pad_docs])
+            top_scores = np.concatenate([top_scores, np.zeros(need, dtype=np.float64)])
 
         if intercept_method == "tail_sample":
             m_tail = self._tail_sample_size if tail_sample_size is None else int(tail_sample_size)
